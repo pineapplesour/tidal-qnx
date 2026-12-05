@@ -107,6 +107,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
     if (status != _RESMGR_DEFAULT) {
         return status;
     }
+    atomic_store(&shm->drv_busy_ns, tidal_now_ns());   /* liveness, for the guard's hang check */
     void *data = _DEVCTL_DATA(msg->i);
     int nbytes = 0;
     pid_t caller = ctp->info.pid;

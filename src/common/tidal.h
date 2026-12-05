@@ -18,6 +18,7 @@
 #define TIDAL_SHM_NAME      "/tidal_state"       /* shared state + telemetry ring */
 #define TIDAL_VENT_NAME     "tidal/vent"         /* name_attach() of ventd (settings) */
 #define TIDAL_GUARD_NAME    "tidal/guard"        /* name_attach() of the safety guard */
+#define TIDAL_GUARD_LAB_NAME "tidal/guard-lab"   /* fault-lab requests, served by a separate guard thread */
 
 #define TIDAL_PERIOD_NS     1000000LL            /* 1 kHz control loop */
 #define TIDAL_HZ            1000
@@ -132,6 +133,7 @@ enum {
     ALM_SENSOR        = 1u << 5,
     ALM_CONTROLLER    = 1u << 6,   /* guard took over: controller missed deadline / died */
     ALM_DRIVER        = 1u << 7,   /* blower driver (lungsim) died or hung; guard restarted it */
+    ALM_NO_VENT       = 1u << 8,   /* nobody is commanding the blower (guard disarmed, controller silent) */
 };
 
 /* ---- Telemetry ring (written by ventd or guard at 1 kHz, read by web) ---- */
@@ -220,6 +222,11 @@ typedef struct {
                                        * seen by the hardware itself (since the last stats reset) */
     _Atomic uint32_t hw_last_gap_us;  /* the last such gap longer than 3 ms */
     _Atomic uint32_t hw_wd_trips;     /* times the 100 ms hardware watchdog stopped the blower */
+    _Atomic uint32_t guard_pauses;    /* guard ticks that came > 5 ms late (the guard itself was not run) */
+    _Atomic uint32_t guard_pause_max_us;
+    _Atomic uint32_t vm_pauses;       /* 1 kHz board ticks that came > 5 ms late: the whole VM was not run */
+    _Atomic uint32_t vm_pause_max_us;
+    _Atomic uint64_t drv_busy_ns;     /* the driver last started handling a request (any client) */
 
     /* telemetry */
     _Atomic uint64_t ring_head;       /* index of next frame to write */

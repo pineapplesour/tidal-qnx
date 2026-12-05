@@ -36,14 +36,19 @@ for line in open(a.dump, errors="replace"):
 
 running = {}
 t0 = None
+last_cmd = None
 out = []
 for t, cpu, cls, ev, at in events:
     if cls == "THREAD" and ev == "THRUNNING":
         running[cpu] = int(re.search(r"pid:(\d+)", at).group(1))
     who = running.get(cpu, 0)
     if t0 is None:
+        if cls == "KER_CALL" and ev.startswith("MSG_SENDV") and who == a.ventd and "0xc0300531" in at:
+            last_cmd = (t, cpu)            # the controller's latest DCMD_TIDAL_XFER before the kill
         if cls == "KER_CALL" and ev.startswith("SIGNAL_KILL") and f"pid:{a.ventd}" in at and "signo:9" in at:
             t0 = t
+            if last_cmd:
+                out.append(((last_cmd[0] - t0) / hz * 1e6, last_cmd[1], "ventd", "MsgSendv DCMD_TIDAL_XFER (last command before the kill)"))
             out.append((0.0, cpu, name.get(who, who), "SignalKill(ventd, SIGKILL)"))
         continue
     us = (t - t0) / hz * 1e6

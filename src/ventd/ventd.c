@@ -378,7 +378,7 @@ static void *control_thread(void *arg)
             b.last_paw = paw;
             if ((float)(now - b.last_good_ns) / 1e9f > s.apnea_s) b.alarms |= ALM_APNEA;
             else b.alarms &= ~ALM_APNEA;
-            uint32_t keep = atomic_load(&shm->alarms) & ALM_CONTROLLER;   /* owned by guard */
+            uint32_t keep = atomic_load(&shm->alarms) & (ALM_CONTROLLER | ALM_NO_VENT);   /* owned by guard */
             atomic_store(&shm->alarms, b.alarms | keep);
             atomic_fetch_or(&shm->alarms_latched, b.alarms);
             atomic_store(&shm->breath_phase, (uint32_t)insp);

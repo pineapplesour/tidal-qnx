@@ -224,8 +224,8 @@ static int status_json(char *b, size_t n)
         "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"handovers\":%u,\"why\":\"%s\",\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
         "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d,\"plant\":%d},"
         "\"driver\":{\"gen\":%u,\"restarts\":%u,\"down_ms\":%u,\"detect_us\":%u,\"why\":\"%s\",\"since_lost_ms\":%lld},"
-        "\"hw\":{\"gap_max_us\":%u,\"last_gap_us\":%u,\"wd_trips\":%u},"
-        "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"guard_tick_max_us\":%u,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
+        "\"hw\":{\"gap_max_us\":%u,\"last_gap_us\":%u,\"wd_trips\":%u,\"vm_pauses\":%u,\"vm_pause_max_us\":%u},"
+        "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"guard_pauses\":%u,\"guard_pause_max_us\":%u,\"guard_tick_max_us\":%u,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
         "\"ctl_prio\":%u,\"storm\":%u,\"hist\":[",
         (unsigned long long)(now / 1000000ull),
         s.pinsp_cmh2o, s.peep_cmh2o, s.rate_bpm, s.ti_s, s.trigger_lpm, s.rise_ms,
@@ -242,8 +242,9 @@ static int status_json(char *b, size_t n)
         atomic_load(&shm->driver_gen), atomic_load(&shm->driver_restarts), atomic_load(&shm->driver_down_ms), atomic_load(&shm->driver_detect_us), dwhy,
         atomic_load(&shm->driver_lost_ns) ? (long long)((now - atomic_load(&shm->driver_lost_ns)) / 1000000) : -1LL,
         atomic_load(&shm->hw_gap_max_us), atomic_load(&shm->hw_last_gap_us), atomic_load(&shm->hw_wd_trips),
+        atomic_load(&shm->vm_pauses), atomic_load(&shm->vm_pause_max_us),
         (unsigned long long)atomic_load(&shm->cycles), (unsigned long long)atomic_load(&shm->deadline_miss),
-        (unsigned long long)atomic_load(&shm->skipped), atomic_load(&shm->guard_tick_max_us), atomic_load(&shm->period_ps) / 1e6,
+        (unsigned long long)atomic_load(&shm->skipped), atomic_load(&shm->guard_pauses), atomic_load(&shm->guard_pause_max_us), atomic_load(&shm->guard_tick_max_us), atomic_load(&shm->period_ps) / 1e6,
         atomic_load(&shm->lat_max_ns) / 1000.0, atomic_load(&shm->exec_max_ns) / 1000.0,
         atomic_load(&shm->ctl_prio), atomic_load(&storm_threads));
     for (int i = 0; i < LAT_BUCKETS && o < (int)n - 32; i++)
@@ -270,7 +271,7 @@ static int lab(int what)
     tidal_msg_t m = { .type = MSG_LAB, .subtype = (uint16_t)what };
     tidal_reply_t r = { 0 };
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_NAME, 0);
+        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_LAB_NAME, 0);
         if (guard_coid < 0) return ENOENT;
         if (MsgSend(guard_coid, &m, sizeof m, &r, sizeof r) >= 0) return r.status;
         if (what == LAB_CRASH_GUARD) return EOK;
@@ -285,7 +286,7 @@ static int lab_patient(const tidal_patient_t *p)
     tidal_msg_t m = { .type = MSG_LAB, .subtype = LAB_SET_PATIENT, .patient = *p };
     tidal_reply_t r = { 0 };
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_NAME, 0);
+        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_LAB_NAME, 0);
         if (guard_coid < 0) return ENOENT;
         if (MsgSend(guard_coid, &m, sizeof m, &r, sizeof r) >= 0) return r.status;
         name_close(guard_coid);

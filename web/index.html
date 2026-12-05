@@ -128,7 +128,7 @@ button{font:inherit}
 <div class="wrap">
  <div class="col">
   <main class="card" id="cMain" style="padding-bottom:16px">
-    <div class="alarm hi" id="almHi"><span>⚠</span><span id="almHiTxt"></span><span class="x"></span></div>
+    <div class="alarm hi" id="almHi"><span>⚠</span><span id="almHiTxt"></span><span class="x"><button class="btn sec" id="silBtn" style="height:34px;width:auto;padding:0 12px;font-size:13px" onclick="silence()">Silence 2 min</button></span></div>
     <div class="alarm med" id="almMed"><span>!</span><span id="almMedTxt"></span><span class="x"><button class="btn sec" style="height:34px;width:auto;padding:0 12px;font-size:13px" onclick="act('ack')">Acknowledge</button></span></div>
     <div class="wave"><canvas id="cP"></canvas><span class="lab">Pressure · cmH₂O</span></div>
     <div class="wave"><canvas id="cF"></canvas><span class="lab">Flow · L/min</span></div>
@@ -231,8 +231,18 @@ const WIN=10000;               // ms shown
 const buf=[];                  // [t,p,f,v,target,phase,owner,jit]
 let st=null, lastSt=null, tOff=null, lastRecv=0;
 let pending=null;
-const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure",128:"Blower driver failure"};
-const HIGH=1|4|8|16|64|128;
+const ALM={256:"NO VENTILATION - nobody drives the blower",1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure",128:"Blower driver failure"};
+const HIGH=1|4|8|16|64|128|256;
+// audible high-priority alarm (IEC 60601-1-8 style burst), silenced for 2 minutes on request
+let actx=null, silUntil=0, lastBurst=0;
+function silence(){ silUntil=Date.now()+120000; logEv("Audible alarm silenced for 2 minutes",""); }
+function burst(){
+  try{ if(!actx) actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){return;}
+  const t0=actx.currentTime;
+  [0,.12,.24,.6,.72,.98,1.1,1.22,1.58,1.7].forEach(d=>{const o=actx.createOscillator(),g=actx.createGain();
+    o.frequency.value=880; g.gain.setValueAtTime(.08,t0+d); g.gain.setValueAtTime(0,t0+d+.09);
+    o.connect(g); g.connect(actx.destination); o.start(t0+d); o.stop(t0+d+.1);});
+}
 
 /* ---------- settings rows ---------- */
 const SET=[
@@ -319,10 +329,11 @@ function onStatus(){
   else if(drv===1){pill.className="pill";$("pilltxt").textContent="Ventilating · ventd";}
   else{pill.className="pill off";$("pilltxt").textContent="No controller";}
   // kpis
-  $("kPpeak").textContent=s.breath.ppeak.toFixed(1); $("kPpeakT").textContent="limit "+s.settings.ppeak.toFixed(0);
-  $("kPeep").textContent=s.breath.peep.toFixed(1); $("kPeepT").textContent="set "+s.settings.peep.toFixed(0);
-  $("kVt").textContent=s.breath.vt.toFixed(0); $("kVtT").textContent="VTi "+s.breath.vti.toFixed(0)+" · low alarm "+s.settings.vtlow.toFixed(0);
-  $("kRr").textContent=s.breath.rr.toFixed(0); $("kRrT").textContent="set "+s.settings.rate.toFixed(0)+(s.breath.trig?" · last triggered":"");
+  const nov=s.driving===0;   // nobody commands the blower: last breath's numbers would be a lie
+  $("kPpeak").textContent=nov?"--":s.breath.ppeak.toFixed(1); $("kPpeakT").textContent="limit "+s.settings.ppeak.toFixed(0);
+  $("kPeep").textContent=nov?"--":s.breath.peep.toFixed(1); $("kPeepT").textContent="set "+s.settings.peep.toFixed(0);
+  $("kVt").textContent=nov?"--":s.breath.vt.toFixed(0); $("kVtT").textContent=(nov?"VTi --":"VTi "+s.breath.vti.toFixed(0))+" · low alarm "+s.settings.vtlow.toFixed(0);
+  $("kRr").textContent=nov?"--":s.breath.rr.toFixed(0); $("kRrT").textContent="set "+s.settings.rate.toFixed(0)+(s.breath.trig?" · last triggered":"");
   const now=s.now_ms;
   if(hzCyc!==null && now-hzT>=900){ hz=(s.timing.cycles-hzCyc)/((now-hzT)/1000); hzCyc=s.timing.cycles; hzT=now; }
   if(hzCyc===null||s.timing.cycles<hzCyc){hzCyc=s.timing.cycles;hzT=now;}
@@ -352,8 +363,10 @@ function onStatus(){
   $("pVent").className="proc"+(drv===1?" own":" dead");
   $("pGuard").className="proc"+(drv===2?" ownG":"");
   // alarms
-  const a=s.alarms, hi=Object.keys(ALM).filter(b=>a&b&HIGH).map(b=>ALM[b]), med=Object.keys(ALM).filter(b=>a&b&~HIGH).map(b=>ALM[b]);
+  const a=s.alarms, hi=Object.keys(ALM).sort((x,y)=>(y==256)-(x==256)||x-y).filter(b=>a&b&HIGH).map(b=>ALM[b]), med=Object.keys(ALM).filter(b=>a&b&~HIGH).map(b=>ALM[b]);
   $("almHi").classList.toggle("on",hi.length>0); $("almHiTxt").textContent=hi.join(" · ");
+  const sil=silUntil>Date.now(); $("silBtn").textContent=sil?`Silenced ${Math.ceil((silUntil-Date.now())/1000)} s`:"Silence 2 min";
+  if(hi.length&&!sil&&Date.now()-lastBurst>10000){ lastBurst=Date.now(); burst(); }
   $("almMed").classList.toggle("on",med.length>0&&!hi.length); $("almMedTxt").textContent=med.join(" · ");
   // events from diffs
   if(p){

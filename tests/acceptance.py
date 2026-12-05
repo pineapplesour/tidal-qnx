@@ -12,7 +12,7 @@ import argparse, json, math, os, sys, threading, time, urllib.request
 from datetime import datetime, timezone
 
 ALM = {1: "HIGH_PRESSURE", 2: "LOW_VT", 4: "APNEA", 8: "DISCONNECT", 16: "OCCLUSION",
-       32: "SENSOR", 64: "CONTROLLER", 128: "DRIVER"}
+       32: "SENSOR", 64: "CONTROLLER", 128: "DRIVER", 256: "NO_VENT"}
 
 
 class Target:
@@ -38,13 +38,19 @@ class Target:
                 time.sleep(0.5)
 
     def state(self):
-        with urllib.request.urlopen(self.url + "/api/state", timeout=5) as r:
-            return json.loads(r.read())
+        for attempt in range(3):          # the VM can stall for seconds when the host is busy
+            try:
+                with urllib.request.urlopen(self.url + "/api/state", timeout=10) as r:
+                    return json.loads(r.read())
+            except (TimeoutError, OSError) as e:
+                print(f"  (state request failed: {e}; retrying)", flush=True)
+                if attempt == 2:
+                    raise
 
     def post(self, path):
         req = urllib.request.Request(self.url + path, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=10) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             return json.loads(e.read())
@@ -261,15 +267,21 @@ def run(t):
     t.post("/api/action?do=guard_off")
     tkill = t.now_ms()
     t.post("/api/action?do=kill")
+    nov = t.wait_until(lambda s: s["driving"] == 0 and s["alarms"] & 256, 1)
+    t_nov = t.now_ms() - tkill
     time.sleep(4)
     w = t.window(tkill + 1500, tkill + 4000)
     pmin = min((f[1] for f in w), default=99)
+    vol = max((f[3] for f in w), default=99)
     t.post("/api/action?do=guard_on")
     s = t.wait_until(lambda s: s["driving"] == 1, 8)
+    cleared = s is not None and not (s["alarms"] & 256)
     check("Without the guard a dead controller means no ventilation (and re-arming recovers)",
-          pmin < 1.0 and s is not None,
-          f"airway pressure fell to {pmin:.1f} cmH2O (simulated hardware watchdog stopped the blower); "
-          f"re-armed guard restored ventilation: {s is not None}")
+          pmin < 1.0 and s is not None and nov is not None and vol < 1 and cleared,
+          f"NO VENTILATION alarm (nobody drives the blower) raised: {nov is not None} (seen {t_nov} ms after the kill); "
+          f"airway pressure fell to {pmin:.1f} cmH2O (simulated hardware watchdog stopped the blower); volume trace "
+          f"held at {vol:.0f} mL instead of the last breath's; re-armed guard restored ventilation: {s is not None}, "
+          f"NO VENTILATION cleared: {cleared}")
 
     # ---------------------------------------------------------------- 12
     baseline(t)

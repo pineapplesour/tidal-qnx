@@ -85,13 +85,23 @@ int main(void)
     printf("tidal-plant: blower, sensors and lung running (pid %d)\n", getpid());
     fflush(stdout);
 
-    uint64_t prev_cmd_ns = 0;
+    uint64_t prev_cmd_ns = 0, prev_tick = 0, paused_ns = 0;   /* paused_ns: VM pauses since the last command */
     int tripped = 0;
     struct _pulse p;
     for (;;) {
         if (MsgReceivePulse(chid, &p, sizeof p, NULL) < 0) continue;
         uint64_t now = tidal_now_ns();
         read_patient();
+        /* The board shares the VM with the software it watches. When the hypervisor
+         * does not run the VM, the simulated lung does not advance either (it steps a
+         * fixed 1 ms per tick), so that time is not time without a command. */
+        if (prev_tick && now - prev_tick > 5000000ull) {
+            uint64_t lost = now - prev_tick - 1000000ull;
+            paused_ns += lost;
+            atomic_fetch_add(&shm->vm_pauses, 1);
+            if (lost / 1000 > atomic_load(&shm->vm_pause_max_us)) atomic_store(&shm->vm_pause_max_us, (uint32_t)(lost / 1000));
+        }
+        prev_tick = now;
 
         /* command register and the board's own watchdog */
         uint64_t cns = atomic_load(&hw->cmd_ns);
@@ -99,16 +109,19 @@ int main(void)
         float cmd; memcpy(&cmd, &bits, sizeof cmd);
         if (cns != prev_cmd_ns) {
             if (prev_cmd_ns && cns > prev_cmd_ns) {
-                uint32_t gap = (uint32_t)((cns - prev_cmd_ns) / 1000);
+                uint64_t g = cns - prev_cmd_ns;
+                g = g > paused_ns ? g - paused_ns : 0;
+                uint32_t gap = (uint32_t)(g / 1000);
                 if (gap > (uint32_t)atomic_load(&shm->hw_gap_max_us)) atomic_store(&shm->hw_gap_max_us, gap);
                 if (gap > 3000) atomic_store(&shm->hw_last_gap_us, gap);
             }
             prev_cmd_ns = cns;
+            paused_ns = 0;
             tripped = 0;
         }
         if (!isfinite(cmd) || cmd < 0) cmd = 0;
         if (cmd > 60) cmd = 60;                       /* pressure relief valve */
-        if (!cns || (now > cns && now - cns > HW_WATCHDOG_NS)) {
+        if (!cns || (now > cns && now - cns > HW_WATCHDOG_NS + paused_ns)) {
             if (cns && !tripped) { tripped = 1; atomic_fetch_add(&shm->hw_wd_trips, 1); }
             cmd = 0;                                  /* watchdog: stop the blower */
         }

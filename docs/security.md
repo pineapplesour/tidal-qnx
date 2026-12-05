@@ -15,7 +15,7 @@ that forges shared state - can it take the blower away from the process that sho
 | Only heartbeats on the controller's own connection count | the guard compares the pulse's `scoid` with the one recorded at hello | `PULSE_HEARTBEAT` |
 | Every command that changes the plant needs a write-mode open | the driver (`ocb->ioflag & _IO_FLAG_WR`) | `io_devctl` |
 | The web server cannot write shared state, signal the controller or change the plant | the kernel: it runs as uid 1001 with a read-only mapping and a read-only driver file | `src/web/tidal-web.c` (`procmgr_ability`, `setuid`) |
-| Faults in the demo (kill, freeze, demote, crash the guard, circuit faults) happen only if the guard allows it | the guard, which carries out every fault-lab request, only when started with `-L` | `src/guard/tidal-guard.c` |
+| Faults in the demo (kill, freeze, demote, crash the guard, circuit faults) happen only if the guard allows it | the guard, which carries out every fault-lab request, only when started with `-L`, on a separate thread and channel (`tidal/guard-lab`) so the 1 kHz tick never runs at a client's priority | `src/guard/tidal-guard.c` (`lab_thread`) |
 | Only the driver may publish `/dev/tidal/hw`, only the guard its name, only the controller its name; only the guard may start processes, and only as the controller or driver type | the kernel (`procnto`), from the QNX security policy in secure mode | `image/secpol/tidal.policy` |
 | The web server may not signal any process, publish any path, lock memory or start processes, even before it drops root | the kernel, same policy (`tidal_web_t`) | `image/secpol/tidal.policy` |
 | A driver that dies or hangs is replaced; a hung one cannot stall the guard | the guard: kernel timeouts on every driver call (`TimerTimeout`), a watchdog thread that ends a driver whose call has been pending for 10 ms, `posix_spawn` of a new driver, re-registration | `src/guard/tidal-guard.c` (`gcall`, `drv_watch`, `drv_lost`) |
@@ -86,9 +86,10 @@ The Tidal part is written by hand from what each process was seen to use, minus 
 |---|---|---|
 | `tidal_plant_t` | lock memory | any channel, connection or path name |
 | `tidal_driver_t` | publish `/dev/tidal/hw` | connect to anything |
-| `tidal_guard_t` | publish its name, connect to the driver and the logger, start processes **only** as `tidal_ventd_t` or `tidal_driver_t` | start anything as itself or another type |
+| `tidal_guard_t` | publish its two names (`tidal/guard`, `tidal/guard-lab`), connect to the driver and the logger, start processes **only** as `tidal_ventd_t` or `tidal_driver_t` | start anything as itself or another type |
 | `tidal_ventd_t` | publish its settings name, connect to the driver, the guard and the logger | start processes, publish any other path |
 | `tidal_web_t` | switch to uid 1001 once, sockets, connect to the guard, ventd and the driver | signal anyone, publish any path, lock memory, start processes |
+| `tidal_trace_t` (debug only) | trace the kernel and map the trace buffers (`on -T tidal_trace_t tracelogger`, used by `scripts/trace-kill.sh`) | anything else; a product image leaves the type out |
 
 Two things got noticeably harder to forge. Without a policy, any root process can publish a path name in
 front of `/dev/tidal/hw` (`_RESMGR_FLAG_BEFORE`) and every process that opens the driver next talks to it
@@ -115,6 +116,7 @@ without types), which is what the codelab uses.
 
 ## What is not covered
 
+- **A root process can still kill the controller.** The probe above shows `signal_ventd: EOK` for a root shell and for a process in the controller's type: the policy keeps them away from the blower and from the driver's path, but not from signalling another root process. The guard then ventilates (that is the kill test), but nothing stops the kill itself.
 - `lungsim`, `ventd` and `tidal-guard` still run as root. Abilities do not govern signals or shared-memory
   writes between processes of the same uid, so a root process (in any type) can still signal the controller
   or scribble on `/tidal_state` - which is why authority never comes from either. Running the driver and the

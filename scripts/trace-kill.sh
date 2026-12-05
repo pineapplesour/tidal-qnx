@@ -7,7 +7,8 @@ OUT=${1:-/tmp/tidal-trace}; mkdir -p "$OUT"
 Q=scripts/qssh; A=http://127.0.0.1:8080
 read V G L W < <(curl -s $A/api/state | python3 -c "import json,sys;p=json.load(sys.stdin)['pids'];print(p['ventd'],p['guard'],p['lungsim'],0)")
 W=$($Q 'pidin -F "%a %N" | grep tidal-web' | awk '{print $1}')
-$Q 'rm -f /tmp/kill.kev; tracelogger -w -s 1 -f /tmp/kill.kev > /dev/null 2>&1 &'
+# under the security policy (secure mode) only the debug type tidal_trace_t may trace
+$Q 'rm -f /tmp/kill.kev; T=; [ -e /proc/boot/secpol.bin ] && T="on -T tidal_trace_t"; $T /system/bin/tracelogger -w -s 1 -f /tmp/kill.kev > /dev/null 2>&1 &'
 sleep 0.5
 curl -s -X POST "$A/api/action?do=kill" > /dev/null
 sleep 2

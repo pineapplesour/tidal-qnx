@@ -44,11 +44,13 @@
 #include <sys/dispatch.h>
 #include <sys/mman.h>
 #include <sys/neutrino.h>
+#include <sys/procfs.h>
 #include <sys/slog2.h>
 #include <secpol/secpol.h>
 #include "tidal.h"
 #include "breath.h"
 
+#define GUARD_PAUSE_NS   (5ull * TIDAL_PERIOD_NS)    /* a tick this late means the guard was not run */
 #define HB_TIMEOUT_NS    (20ull * TIDAL_PERIOD_NS)   /* hang detection; death is detected by the kernel */
 #define HANG_KILL_NS     (2000ull * 1000000ull)
 #define RESPAWN_DELAY_NS (150ull * 1000000ull)
@@ -160,6 +162,24 @@ static uint64_t drv_down_since, drv_last_ok;
 static _Atomic pid_t drv_pid_a = -1;     /* driver pid, for the watchdog thread */
 static _Atomic int drv_killed_hung;
 
+/* State of the driver's (single) thread, read from procfs: STATE_STOPPED for a
+ * stopped driver, a blocked state for a deadlocked one, RUNNING/READY for one
+ * that is computing - or that the hypervisor is not running. -1 if unknown. */
+static int drv_state(pid_t pid)
+{
+    char p[32];
+    snprintf(p, sizeof p, "/proc/%d/as", pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    procfs_status st;
+    memset(&st, 0, sizeof st);
+    st.tid = 1;
+    int r = devctl(fd, DCMD_PROC_TIDSTATUS, &st, sizeof st, NULL);
+    close(fd);
+    return r == EOK ? st.state : -1;
+}
+#define DRV_RUNNING_HANG_NS (50ull * 1000000ull)   /* a driver that is "running" gets longer */
+
 static void *drv_watch(void *arg)
 {
     (void)arg;
@@ -173,7 +193,17 @@ static void *drv_watch(void *arg)
         int paused = now - prev > 5000000ull;  /* we overslept too: the VM was paused, judge nothing */
         prev = now;
         if (paused || !since || now < since || now - since < DRV_HANG_NS) continue;
+        /* Our call has been pending for 10 ms. If the driver has started on any
+         * request (ventd's, at 1 kHz) in that time, it is not hung: our own thread
+         * was merely held up between the reply and clearing xfer_since. */
+        uint64_t busy = atomic_load(&shm->drv_busy_ns);
+        if (busy > since && now - busy < DRV_HANG_NS) continue;
         pid_t d = atomic_load(&drv_pid_a);
+        /* A stopped or blocked driver is hung now. One the kernel shows as running or
+         * ready may be computing, or (on this VM) on a vCPU the hypervisor is not
+         * running: give it until 50 ms, still well inside the board's 100 ms watchdog. */
+        int stt = d > 0 ? drv_state(d) : -1;
+        if ((stt == STATE_RUNNING || stt == STATE_READY) && now - since < DRV_RUNNING_HANG_NS) continue;
         if (d > 0 && kill(d, SIGKILL) == 0) {
             atomic_store(&drv_killed_hung, 1);
             atomic_store(&xfer_since, 0);
@@ -279,6 +309,91 @@ static int set_ctl_prio(pid_t ventd, int policy, int prio)
     return EOK;
 }
 
+/* ---------------- fault lab: its own thread and channel ----------------
+ * Lab requests come from the web server at its priority (12). They are served
+ * here, not on the 1 kHz tick channel, so the supervisor's tick thread never
+ * runs at a client's priority and never waits behind a lab request. The only
+ * request that touches the driver (SET_PATIENT) is handed to the tick thread
+ * through a mailbox, so that a single thread talks to the driver. */
+static _Atomic pid_t ventd_a = -1, drv_pid_lab = -1;
+static _Atomic int armed_a = 1;
+static tidal_patient_t lab_pat;
+static _Atomic int lab_pat_req, lab_pat_st;      /* req: 0 idle, 1 posted, 2 done */
+static pthread_mutex_t gset_mx = PTHREAD_MUTEX_INITIALIZER;
+static tidal_settings_t gset_pub;                /* copy of gset for lab replies */
+
+static void *lab_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(0, "fault-lab");
+    struct sched_param sp = { .sched_priority = PRIO_WEB };
+    pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+    name_attach_t *la = name_attach(NULL, TIDAL_GUARD_LAB_NAME, 0);
+    if (!la) { LOG(SLOG2_ERROR, "guard: name_attach %s: %s", TIDAL_GUARD_LAB_NAME, strerror(errno)); return NULL; }
+    union { struct _pulse p; struct _io_connect c; tidal_msg_t m; } in;
+    struct _msg_info info;
+    for (;;) {
+        int rcvid = MsgReceive(la->chid, &in, sizeof in, &info);
+        if (rcvid < 0) continue;
+        if (rcvid == 0) { if (in.p.code == _PULSE_CODE_DISCONNECT) ConnectDetach(in.p.scoid); continue; }
+        if (in.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+        tidal_reply_t r = { 0 };
+        pid_t ventd = atomic_load(&ventd_a);
+        if (in.m.type != MSG_LAB) r.status = ENOSYS;
+        else if (!lab_enabled) r.status = EPERM;
+        else switch (in.m.subtype) {
+        case LAB_KILL:   r.status = ventd > 0 && kill(ventd, SIGKILL) == 0 ? EOK : ESRCH; break;
+        case LAB_HANG:   r.status = ventd > 0 && kill(ventd, SIGSTOP) == 0 ? EOK : ESRCH; break;
+        case LAB_RESUME: r.status = ventd > 0 && kill(ventd, SIGCONT) == 0 ? EOK : ESRCH; break;
+        case LAB_RT_ON:  r.status = set_ctl_prio(ventd, SCHED_FIFO, PRIO_CONTROL); break;
+        case LAB_RT_OFF: r.status = set_ctl_prio(ventd, SCHED_RR, PRIO_DEGRADED); break;
+        case LAB_GUARD_ON:  atomic_store(&armed_a, 1); atomic_store(&shm->guard_armed, 1); break;
+        case LAB_GUARD_OFF: atomic_store(&armed_a, 0); atomic_store(&shm->guard_armed, 0); break;
+        case LAB_RESET_STATS:
+            for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&shm->lat_hist[i], 0);
+            atomic_store(&shm->lat_max_ns, 0);
+            atomic_store(&shm->exec_max_ns, 0);
+            atomic_store(&shm->deadline_miss, 0);
+            atomic_store(&shm->skipped, 0);
+            atomic_store(&shm->guard_tick_max_us, 0);
+            atomic_store(&shm->hw_gap_max_us, 0);
+            atomic_store(&shm->guard_pauses, 0);
+            atomic_store(&shm->vm_pauses, 0);
+            atomic_store(&shm->vm_pause_max_us, 0);
+            atomic_store(&shm->guard_pause_max_us, 0);
+            atomic_store(&shm->stats_reset_ns, tidal_now_ns());
+            break;
+        case LAB_CRASH_DRIVER: case LAB_HANG_DRIVER: {
+            pid_t d = atomic_load(&drv_pid_lab);
+            if (d <= 0) d = atomic_load(&shm->lungsim_pid);
+            r.status = d > 0 && kill(d, in.m.subtype == LAB_CRASH_DRIVER ? SIGKILL : SIGSTOP) == 0 ? EOK : ESRCH;
+            break;
+        }
+        case LAB_SET_PATIENT: {
+            lab_pat = in.m.patient;
+            atomic_store(&lab_pat_req, 1);       /* the tick thread does the driver call */
+            int w = 0;
+            while (atomic_load(&lab_pat_req) != 2 && w++ < 200) usleep(1000);
+            int one = 1;
+            if (atomic_compare_exchange_strong(&lab_pat_req, &one, 0)) r.status = ETIMEDOUT;   /* driver down */
+            else { r.status = atomic_load(&lab_pat_st); atomic_store(&lab_pat_req, 0); }
+            break;
+        }
+        case LAB_CRASH_GUARD:
+            LOG(SLOG2_WARNING, "guard: fault lab asked the guard to crash itself");
+            MsgReply(rcvid, EOK, &r, sizeof r);
+            kill(getpid(), SIGKILL);
+            break;
+        default: r.status = ENOSYS;
+        }
+        if (in.m.type == MSG_LAB && r.status == EOK)
+            LOG(SLOG2_INFO, "guard: fault lab request %d from pid %d", in.m.subtype, info.pid);
+        pthread_mutex_lock(&gset_mx); r.settings = gset_pub; pthread_mutex_unlock(&gset_mx);
+        MsgReply(rcvid, EOK, &r, sizeof r);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     int opt, spawn_first = 0, restarted = 0;
@@ -331,6 +446,8 @@ int main(int argc, char **argv)
     drv_pid = atomic_load(&shm->lungsim_pid);
     atomic_store(&drv_pid_a, drv_pid);
     { pthread_t wt; pthread_create(&wt, NULL, drv_watch, NULL); }
+    if (drv_state(drv_pid) < 0) LOG(SLOG2_WARNING, "guard: cannot read the driver's thread state; a running driver will be judged hung after 10 ms");
+    pthread_mutex_lock(&gset_mx); gset_pub = gset; pthread_mutex_unlock(&gset_mx);
     int state = restarted ? ST_MONITOR : ST_BACKUP;
     if (!restarted) set_owner(OWNER_GUARD, 0);      /* hold the blower until a controller says hello */
     else spawn_first = 0;
@@ -339,6 +456,7 @@ int main(int argc, char **argv)
     int armed = 1;
     if (restarted) armed = atomic_load(&shm->guard_armed) != 0;     /* keep the lab state we inherit */
     else { atomic_store(&shm->guard_armed, 1); atomic_store(&shm->want_prio, PRIO_CONTROL); }
+    atomic_store(&armed_a, armed);
     uint64_t prev_tick = 0;
     uint64_t last_hb = 0, hb_since = 0, dead_since = restarted ? 0 : tidal_now_ns(), backup_since = tidal_now_ns();
     pid_t ventd = -1;
@@ -348,15 +466,19 @@ int main(int argc, char **argv)
     float integ = 0, u_prev = 0;
     uint32_t seq = 0;
     if (spawn_first) ventd = spawn_ventd(0);
+    if (lab_enabled) { pthread_t lt; pthread_create(&lt, NULL, lab_thread, NULL); }
     LOG(SLOG2_INFO, "tidal-guard: armed (pid %d)%s%s", getpid(), restarted ? ", supervising the running controller" : "",
         lab_enabled ? ", fault lab enabled" : "");
 
     union { struct _pulse p; struct _io_connect c; tidal_msg_t m; } in;
     struct _msg_info info;
     for (;;) {
+        atomic_store(&ventd_a, ventd);         /* for the fault-lab thread */
+        atomic_store(&drv_pid_lab, drv_pid);
         int rcvid = MsgReceive(att->chid, &in, sizeof in, &info);
         if (rcvid < 0) continue;
         uint64_t now = tidal_now_ns();
+        armed = atomic_load(&armed_a);
         if (rcvid > 0) {
             if (in.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
             tidal_reply_t r = { 0 };
@@ -385,46 +507,11 @@ int main(int argc, char **argv)
                 if (info.pid != ventd) r.status = EPERM;                /* only the current controller */
                 else if (!tidal_settings_valid(&in.m.settings)) r.status = EINVAL;
                 else gset = in.m.settings;
-            } else if (in.m.type == MSG_LAB) {
-                r.status = lab_enabled ? EOK : EPERM;
-                if (lab_enabled) switch (in.m.subtype) {
-                case LAB_KILL:   r.status = ventd > 0 && kill(ventd, SIGKILL) == 0 ? EOK : ESRCH; break;
-                case LAB_HANG:   r.status = ventd > 0 && kill(ventd, SIGSTOP) == 0 ? EOK : ESRCH; break;
-                case LAB_RESUME: r.status = ventd > 0 && kill(ventd, SIGCONT) == 0 ? EOK : ESRCH; break;
-                case LAB_RT_ON:  r.status = set_ctl_prio(ventd, SCHED_FIFO, PRIO_CONTROL); break;
-                case LAB_RT_OFF: r.status = set_ctl_prio(ventd, SCHED_RR, PRIO_DEGRADED); break;
-                case LAB_GUARD_ON:  armed = 1; atomic_store(&shm->guard_armed, 1); break;
-                case LAB_GUARD_OFF: armed = 0; atomic_store(&shm->guard_armed, 0); break;
-                case LAB_RESET_STATS:
-                    for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&shm->lat_hist[i], 0);
-                    atomic_store(&shm->lat_max_ns, 0);
-                    atomic_store(&shm->exec_max_ns, 0);
-                    atomic_store(&shm->deadline_miss, 0);
-                    atomic_store(&shm->skipped, 0);
-                    atomic_store(&shm->guard_tick_max_us, 0);
-                    atomic_store(&shm->hw_gap_max_us, 0);
-                    atomic_store(&shm->stats_reset_ns, tidal_now_ns());
-                    break;
-                case LAB_CRASH_DRIVER: case LAB_HANG_DRIVER: {
-                    pid_t d = drv_pid > 0 ? drv_pid : atomic_load(&shm->lungsim_pid);
-                    r.status = d > 0 && kill(d, in.m.subtype == LAB_CRASH_DRIVER ? SIGKILL : SIGSTOP) == 0 ? EOK : ESRCH;
-                    break;
-                }
-                case LAB_SET_PATIENT:
-                    r.status = gcall(DCMD_TIDAL_SET_PATIENT, &in.m.patient, sizeof in.m.patient);
-                    break;
-                case LAB_CRASH_GUARD:
-                    LOG(SLOG2_WARNING, "guard: fault lab asked the guard to crash itself");
-                    MsgReply(rcvid, EOK, &r, sizeof r);
-                    kill(getpid(), SIGKILL);
-                    break;
-                default: r.status = ENOSYS;
-                }
-                if (r.status == EOK) LOG(SLOG2_INFO, "guard: fault lab request %d from pid %d", in.m.subtype, info.pid);
             } else {
                 r.status = ENOSYS;
             }
             r.settings = gset;
+            pthread_mutex_lock(&gset_mx); gset_pub = gset; pthread_mutex_unlock(&gset_mx);
             MsgReply(rcvid, EOK, &r, sizeof r);
             continue;
         }
@@ -464,6 +551,21 @@ int main(int argc, char **argv)
         tidal_xfer_t x = { .cmd = { .owner = OWNER_NONE } };
         if (prev_tick && (now - prev_tick) / 1000 > atomic_load(&shm->guard_tick_max_us))
             atomic_store(&shm->guard_tick_max_us, (uint32_t)((now - prev_tick) / 1000));
+        if (prev_tick && now - prev_tick > GUARD_PAUSE_NS) {
+            /* The guard itself was not run for a while (on this VM: the hypervisor
+             * withheld the vCPU). Heartbeats that ventd sent meanwhile may still be
+             * queued behind this higher-priority tick, so do not count the time the
+             * guard was not running against the controller. A dead controller is
+             * still reported by the kernel at once (disconnect pulse). */
+            uint64_t lost = now - prev_tick - TIDAL_PERIOD_NS;
+            /* heartbeats processed before this tick may already be recent: never
+             * move a timestamp past now (unsigned now - last_hb would wrap) */
+            if (last_hb) last_hb = last_hb + lost < now ? last_hb + lost : now;
+            if (win_start) win_start = win_start + lost < now ? win_start + lost : now;
+            atomic_fetch_add(&shm->guard_pauses, 1);
+            if (lost / 1000 > atomic_load(&shm->guard_pause_max_us))
+                atomic_store(&shm->guard_pause_max_us, (uint32_t)(lost / 1000));
+        }
         float dt = prev_tick ? (float)(now - prev_tick) / 1e9f : 0.001f;
         if (dt > 0.005f) dt = 0.005f;
         prev_tick = now;
@@ -486,6 +588,10 @@ int main(int argc, char **argv)
             backup_since = now;
             integ = sane_integ(); u_prev = sane_cmd(&gset);
         }
+        if (atomic_load(&lab_pat_req) == 1) {  /* patient change posted by the fault-lab thread */
+            atomic_store(&lab_pat_st, gcall(DCMD_TIDAL_SET_PATIENT, &lab_pat, sizeof lab_pat));
+            atomic_store(&lab_pat_req, 2);
+        }
 
         if (state == ST_MONITOR) {
             int dr = gxfer(&x);                /* read-only sample, also a driver liveness check */
@@ -498,6 +604,11 @@ int main(int argc, char **argv)
                 continue;
             }
             atomic_store(&shm->driving, hb_ok ? OWNER_VENTD : OWNER_NONE);
+            if (!hb_ok && !armed) {            /* nobody commands the blower: say so, top priority */
+                atomic_fetch_or(&shm->alarms, ALM_NO_VENT);
+                atomic_fetch_or(&shm->alarms_latched, ALM_NO_VENT);
+                shm->vol_disp = 0;
+            } else atomic_fetch_and(&shm->alarms, ~ALM_NO_VENT);
             if (!hb_ok) {
                 atomic_fetch_or(&shm->alarms, ALM_CONTROLLER);
                 atomic_fetch_or(&shm->alarms_latched, ALM_CONTROLLER);
@@ -533,6 +644,7 @@ int main(int argc, char **argv)
 
         /* ---------------- backup ventilation ---------------- */
         atomic_store(&shm->driving, OWNER_GUARD);
+        atomic_fetch_and(&shm->alarms, ~ALM_NO_VENT);
         uint64_t bs = atomic_load(&shm->breath_start_ns);
         if (bs > now || now - bs > (uint64_t)(2.0f * 60.0f / s.rate_bpm * 1e9f)) bs = 0;   /* implausible clock */
         if (bs == 0 || breath_due(&s, now, bs)) {

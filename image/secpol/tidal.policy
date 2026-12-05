@@ -433,6 +433,7 @@ type tidal_plant_t;      # tidal-plant: the simulated board
 type tidal_driver_t;     # lungsim: blower/sensor driver, /dev/tidal/hw
 type tidal_guard_t;      # tidal-guard: supervisor
 type tidal_ventd_t;      # ventd: controller (spawned by the guard)
+type tidal_trace_t;      # debug only: kernel tracing (tracelogger) for docs/takeover-trace.md
 type tidal_web_t;        # tidal-web: bedside screen, network facing
 
 # The hardware stand-in: maps its registers, locks memory. No channels, no
@@ -460,6 +461,7 @@ allow tidal_driver_t self:ability {
 # the driver type (derive_type), never as itself or anything else.
 allow_attach tidal_guard_t {
     /dev/name/local/tidal/guard
+    /dev/name/local/tidal/guard-lab
 };
 allow tidal_guard_t self:ability {
     mem_lock
@@ -468,6 +470,7 @@ allow tidal_guard_t self:ability {
     map_fixed
     public_channel
     channel_connect:slogger_t,tidal_driver_t
+    xprocess_query:0
     settypeid:tidal_ventd_t,tidal_driver_t
 };
 derive_type tidal_guard_t ventd tidal_ventd_t;
@@ -503,6 +506,17 @@ allow tidal_web_t self:ability {
     map_fixed
     network/jailroot
 };
+# Debug only: a root shell may run tracelogger in this type (`on -T tidal_trace_t
+# tracelogger ...`) to record the kernel trace in docs/takeover-trace.md. It may
+# trace and map the trace buffers, nothing else; a product image leaves it out.
+allow tidal_trace_t self:ability {
+    trace
+    mem_phys
+    mem_lock
+    prot_exec
+    map_fixed
+    channel_connect:devb_t,slogger_t,pipe_t
+};
 # ================= end of Tidal =================
 
 # === Rules for type user_root_t ============
@@ -523,7 +537,7 @@ allow user_root_t self:ability {
     map_fixed
     xprocess_query:20-22,24-25,29-30,33-34,37,43-44,47-48,1001
     channel_connect:slogger_t,devb_t,pipe_t,tidal_driver_t
-    settypeid:tidal_plant_t,tidal_driver_t,tidal_web_t,tidal_guard_t,tidal_ventd_t
+    settypeid:tidal_plant_t,tidal_driver_t,tidal_web_t,tidal_guard_t,tidal_ventd_t,tidal_trace_t
     iofunc/chown
 };
 allow user_root_t self:ability {
