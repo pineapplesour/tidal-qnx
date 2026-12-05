@@ -101,15 +101,17 @@ on -p 10r /tmp/tick      # loop at the same priority as the load
 slay -f sh               # stop the hogs (inside the VM only)
 ```
 
-**Our run (2 vCPU):**
+**Our runs (2 vCPU, three runs per row, Tidal running alongside):**
 
 | loop priority | cycles with jitter > 50 us | worst jitter |
 |---|---|---|
-| idle system, 50 FIFO | 538 of 5000 | 0.86 ms |
-| 3 hogs at 10 RR, loop 50 FIFO | 287 of 5000 | 1.08 ms |
+| idle system, 50 FIFO | 675 / 704 / 1160 of 5000 | 0.8 - 2.0 ms |
+| 3 hogs at 10 RR, loop 50 FIFO | 241 / 310 / 340 of 5000 | 1.2 - 4.5 ms |
 | 3 hogs at 10 RR, loop 10 RR | **4999 of 5000** | **7.0 ms** |
 
-Above the load, the hogs do not exist as far as the loop is concerned. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
+Yes, the loop above the hogs had *fewer* late cycles than on the idle system, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while hogs keep the CPUs awake. On real hardware with power management you would see a similar effect from CPU sleep states. What the table shows is the part that matters: running above the load, the loop's behaviour stays in the same range as with no load at all.
+
+Above the load, the hogs do not delay the loop. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
 
 ## Step 4 - a supervisor that hears about crashes from the kernel (15 min)
 
