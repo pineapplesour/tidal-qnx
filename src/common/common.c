@@ -154,7 +154,7 @@ int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n)
         munmap(w, sizeof *w);
     }
     int root = geteuid() == 0;
-    int blocked = r_owner == EPERM && r_reg == EBUSY && xfer_blocked &&
+    int blocked = r_owner == EPERM && (r_reg == EBUSY || r_reg == EPERM) && xfer_blocked &&
                   (root || (shm_err != EOK && sig_err != EOK));
     snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"uid\":%d,\"shm_write\":\"%s\",\"signal_ventd\":\"%s\","
              "\"set_owner\":\"%s\",\"register_guard\":\"%s\",\"blower_cmd_rejected\":%s}",

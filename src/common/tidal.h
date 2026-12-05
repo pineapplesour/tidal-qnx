@@ -83,7 +83,10 @@ typedef struct {             /* DCMD_TIDAL_SET_OWNER payload */
 #define DCMD_TIDAL_SET_PATIENT __DIOT (_DCMD_MISC, 0x33, tidal_patient_t)
 #define DCMD_TIDAL_GET_PATIENT __DIOF (_DCMD_MISC, 0x34, tidal_patient_t)
 /* The guard registers itself once; the driver remembers the caller's pid (from
- * the kernel, ctp->info.pid) and only that process may move ownership. */
+ * the kernel, ctp->info.pid) and only that process may move ownership.
+ * Registration needs a write-mode open and effective uid 0 (checked with the
+ * kernel's credentials of the caller); every command that changes the plant
+ * needs a write-mode open. */
 #define DCMD_TIDAL_REGISTER_GUARD __DION(_DCMD_MISC, 0x35)
 
 /* ---- Ventilator settings (pressure-controlled, assist/control) ---- */
@@ -201,7 +204,7 @@ enum {
 enum { HELLO_OFFER = 0,             /* "use my settings" (fresh start, or a new guard) */
        HELLO_RESUME = 1 };          /* "give me yours" (respawned controller) */
 enum { LAB_KILL = 1, LAB_HANG, LAB_RESUME, LAB_RT_ON, LAB_RT_OFF,
-       LAB_GUARD_ON, LAB_GUARD_OFF, LAB_RESET_STATS, LAB_CRASH_GUARD };
+       LAB_GUARD_ON, LAB_GUARD_OFF, LAB_RESET_STATS, LAB_CRASH_GUARD, LAB_SET_PATIENT };
 
 /* tidal-web drops root and runs as this uid: it can read the shared state and
  * talk to the guard and the driver, but it cannot write shared memory or
@@ -212,6 +215,7 @@ typedef struct {
     uint16_t subtype;
     int32_t  pid;
     tidal_settings_t settings;
+    tidal_patient_t  patient;       /* LAB_SET_PATIENT */
 } tidal_msg_t;
 
 typedef struct {

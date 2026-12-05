@@ -23,11 +23,14 @@ After requesting the licence, open the myQNX License Manager, click **Accept Lic
 ```sh
 ./qnx-setup-*-linux.run --nox11 -- force-override disable-auto-start agree-to-license-terms ~/qnxsoftwarecenter
 cd ~/qnxsoftwarecenter/qnxsoftwarecenter
-./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' -syncLicenseKeys -activateAll
-./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' \
+QNXUSER=you@example.com
+read -rsp "myQNX password: " QNXPW; echo     # typed, not stored in your shell history
+./qnxsoftwarecenter_clt -myqnx.user "$QNXUSER" -myqnx.password "$QNXPW" -syncLicenseKeys -activateAll
+./qnxsoftwarecenter_clt -myqnx.user "$QNXUSER" -myqnx.password "$QNXPW" \
     -installBaseline com.qnx.qnx800 -destination ~/qnx800
-./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' \
+./qnxsoftwarecenter_clt -myqnx.user "$QNXUSER" -myqnx.password "$QNXPW" \
     -destination ~/qnx800 -installPackage com.qnx.qnx800.host.mkqnximage
+unset QNXPW
 ```
 
 Build an image with an SSH key baked in:
@@ -109,9 +112,12 @@ kill $pids                # stop the hogs
 | 3 hogs at 10 RR, loop 50 FIFO | 241 / 310 / 340 of 5000 | 1.2 - 4.5 ms |
 | 3 hogs at 10 RR, loop 10 RR | **4999 of 5000** | **7.0 ms** |
 
-Yes, the loop above the hogs had *fewer* late cycles than on the idle system, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while hogs keep the CPUs awake. On real hardware with power management you would see a similar effect from CPU sleep states. What the table shows is the part that matters: running above the load, the loop's behaviour stays in the same range as with no load at all.
+How to read this table:
 
-Above the load, the number of late cycles stays in the idle range; the worst case grows (up to 4.5 ms here) because the nested hypervisor preempts the whole VM, not because of the hogs. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
+- **Loop above the load (row 2 vs row 1).** The hogs do not make the loop late. It even had *fewer* late cycles than on the idle system, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while busy hogs keep the CPUs awake (real hardware shows a similar effect from CPU sleep states). The worst case grew to 4.5 ms in one run because the outer hypervisor paused the whole VM, which no priority inside the guest can prevent.
+- **Loop among the load (row 3).** At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
+
+On real hardware, measure the same three rows again: only rows 1 and 2 should move closer together.
 
 ## Step 4 - a supervisor that hears about crashes from the kernel (15 min)
 
@@ -181,8 +187,35 @@ worker 954399: connected
 Restarting a crashed controller is not enough if the machine stops in between. Tidal adds three things on top of steps 2-4; each is a few lines you can read:
 
 1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). It sends its first command right away instead of waiting for its next tick; over 20 kills the blower was left without a command for 0.58 - 1.57 ms (median 0.97 ms), and a [kernel trace](takeover-trace.md) shows each step.
-2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that. And when the supervisor itself dies, the driver sees its file close (`close_ocb`) and gives the blower back to the controller.
+2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`; the driver checks with `iofunc_client_info_ext()` that the caller runs as root); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that. And when the supervisor itself dies, the driver sees its file close (`close_ocb`) and gives the blower back to the controller.
 3. **State lives outside the process.** Breath timing, integrated volume and the controller's last command sit in shared memory, so both the backup and the respawned controller (`ventd -r`) continue the breath already in progress, and control is handed back only at the start of an exhalation after 200 ms of steady heartbeats.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `qcc: command not found` | The SDP environment is not loaded in this shell: `source ~/qnx800/qnxsdp-env.sh`. |
+| `make` in your own project "succeeds" but the target still runs the old program | Same cause: without the environment the build fails and an old binary gets copied. Check the timestamps of what you copy. |
+| `ssh: connect to host 127.0.0.1 port 2240: Connection refused` | QEMU is still booting (give it 10-20 s), or the `hostfwd` option is missing from the QEMU command line. |
+| `Permission denied (publickey)` | The image was built with a different public key than the one you pass with `-i`. Rebuild with `--ssh-ident=$HOME/.ssh/qnx_vm.pub`. |
+| `name_open: No such file or directory` in the worker | Start the guard first; the worker looks it up by name. |
+| `on: Operation not permitted` when choosing a priority | You are not root on the target. Log in as root, or give your user the `PROCMGR_AID_PRIORITY` ability. |
+| Huge worst-case jitter on an idle system | Expected in a nested VM (see step 3). Compare conditions with each other, not with hardware numbers. |
+
+## Clean up
+
+```sh
+# in the QEMU console press Ctrl-A then X (or close its window) to stop the VM
+rm -rf ~/qnxvm                      # the image; the SDP in ~/qnx800 can stay for next time
+```
+
+Inside the VM nothing persists outside `/data` unless you copied it there.
+
+## What you built
+
+- A periodic loop that the **kernel** wakes, through a timer pulse on a private, fixed-priority channel, and a way to measure it honestly (period jitter, not distance to an ideal grid).
+- Evidence that on QNX **priority, not luck,** decides whether the loop is on time under load.
+- A supervisor that is told by the **kernel** when a worker dies (`_PULSE_CODE_DISCONNECT`), finds a hung one from heartbeats, takes the worker's identity from the kernel (`_msg_info.pid`) instead of trusting what it says, and uses one recovery path for both.
 
 ## Where to go next
 

@@ -170,6 +170,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
     void *data = _DEVCTL_DATA(msg->i);
     int nbytes = 0;
     pid_t caller = ctp->info.pid;
+    int writer = (ocb->ioflag & _IO_FLAG_WR) != 0;     /* opened O_WRONLY / O_RDWR */
 
     switch (msg->i.dcmd) {
     case DCMD_TIDAL_XFER: {
@@ -177,7 +178,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         tidal_xfer_t *x = data;
         uint64_t now = tidal_now_ns();
         pthread_mutex_lock(&mtx);
-        if (x->cmd.owner == owner && owner != OWNER_NONE && caller == owner_pid(owner)) {
+        if (writer && x->cmd.owner == owner && owner != OWNER_NONE && caller == owner_pid(owner)) {
             if (handover_pending) {
                 /* actuator gap of this handover: last command of the previous
                  * owner -> first command of the new one */
@@ -208,8 +209,17 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         break;
     }
     case DCMD_TIDAL_REGISTER_GUARD:
-        /* first come, first served; a new guard may register only after the
-         * previous guard's connection has closed (see io_close_ocb) */
+        /* Only a root process with the driver open for writing may register,
+         * and only one: a new guard may register once the previous guard's
+         * connection has closed (see io_close_ocb). The uid comes from the
+         * kernel's view of the caller, not from anything the caller sends. */
+        if (!writer) return EPERM;
+        {
+            struct _client_info *ci = NULL;
+            int uid_ok = iofunc_client_info_ext(ctp, 0, &ci, 0) == EOK && ci && ci->cred.euid == 0;
+            if (ci) iofunc_client_info_ext_free(&ci);
+            if (!uid_ok) return EPERM;
+        }
         if (auth_guard > 0 && auth_guard != caller) return EBUSY;
         pthread_mutex_lock(&mtx);
         auth_guard = caller;
@@ -223,6 +233,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         if (short_msg(msg, sizeof(tidal_owner_t))) return EINVAL;
         tidal_owner_t *o = data;
         if (o->owner > OWNER_GUARD) return EINVAL;
+        if (!writer) return EPERM;
         /* Only the registered safety guard may move actuator ownership. */
         if (auth_guard <= 0 || caller != auth_guard) return EPERM;
         if (o->owner == OWNER_VENTD && o->ventd_pid <= 0) return EINVAL;
@@ -237,6 +248,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
     }
     case DCMD_TIDAL_SET_PATIENT: {
         if (short_msg(msg, sizeof(tidal_patient_t))) return EINVAL;
+        if (!writer) return EPERM;
         tidal_patient_t *np = data;
         pthread_mutex_lock(&mtx);
         pat = *np;

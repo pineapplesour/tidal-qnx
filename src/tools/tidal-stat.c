@@ -63,9 +63,12 @@ int main(int argc, char **argv)
         return 1;
     }
     int opt, watch = 0, hist = 0;
-    while ((opt = getopt(argc, argv, "wHrA")) != -1) {
+    int drop_uid = -1;
+    while ((opt = getopt(argc, argv, "wHrAU:")) != -1) {
+        if (opt == 'U') drop_uid = atoi(optarg);   /* with -A: open as root, then become this uid */
         if (opt == 'A') {                     /* act like a compromised process */
             int fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC);
+            if (fd >= 0 && drop_uid > 0 && (setgid(drop_uid) < 0 || setuid(drop_uid) < 0)) { perror("setuid"); return 1; }
             char b[256];
             if (fd < 0) {                     /* without root we cannot even open the driver */
                 printf("{\"ok\":true,\"blocked\":true,\"uid\":%d,\"open_driver\":\"%s\"}\n",

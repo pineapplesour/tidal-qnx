@@ -10,10 +10,10 @@
  *   POST /api/action    ?do=kill|hang|resume|storm_on|storm_off|rt_on|rt_off|
  *                           guard_on|guard_off|ack|reset_stats|rogue|crash_guard
  *
- * Least privilege: the server opens the driver and a read-only mapping of the
- * shared state, binds its port, then drops root (uid TIDAL_WEB_UID). It cannot
- * write shared memory or signal the controller; fault-lab actions are requests
- * to tidal-guard, which carries them out only if it was started with -L.
+ * Least privilege: the server opens the driver read-only and maps the shared
+ * state read-only, binds its port, then drops root (uid TIDAL_WEB_UID). It cannot
+ * write shared memory, signal the controller or change the plant; every
+ * fault-lab action (patient-circuit faults included) is a request to tidal-guard, which carries them out only if it was started with -L.
  * Bind address: -b ADDR (default 0.0.0.0, needed behind QEMU port forwarding).
  *
  * Settings go to ventd by MsgSend() (QNX priority inheritance: ventd's settings
@@ -250,6 +250,20 @@ static int lab(int what)
     return EIO;
 }
 
+static int lab_patient(const tidal_patient_t *p)
+{
+    tidal_msg_t m = { .type = MSG_LAB, .subtype = LAB_SET_PATIENT, .patient = *p };
+    tidal_reply_t r = { 0 };
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_NAME, 0);
+        if (guard_coid < 0) return ENOENT;
+        if (MsgSend(guard_coid, &m, sizeof m, &r, sizeof r) >= 0) return r.status;
+        name_close(guard_coid);
+        guard_coid = -1;
+    }
+    return EIO;
+}
+
 static void handle_settings(int fd, const char *q)
 {
     tidal_msg_t m = { .type = MSG_SET_SETTINGS };
@@ -284,7 +298,7 @@ static void handle_patient(int fd, const char *q)
         p.fault = !strcmp(f, "disconnect") ? FAULT_DISCONNECT : !strcmp(f, "occlusion") ? FAULT_OCCLUSION
                 : !strcmp(f, "stuck") ? FAULT_SENSOR_STUCK : FAULT_NONE;
     }
-    int st = devctl(hw_fd, DCMD_TIDAL_SET_PATIENT, &p, sizeof p, NULL);
+    int st = lab_patient(&p);          /* the guard applies it, if the fault lab is enabled */
     const char *b = st == EOK ? "{\"ok\":true}" : "{\"ok\":false}";
     reply(fd, "200 OK", "application/json", b, strlen(b));
 }
@@ -405,7 +419,7 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map_ro(); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDONLY | O_CLOEXEC);   /* read only: sensors and status */ if (hw_fd < 0) usleep(50000); }
     if (!shm || hw_fd < 0) { fprintf(stderr, "tidal-web: lungsim not running\n"); return 1; }
     tidal_set_fifo(PRIO_WEB);
 

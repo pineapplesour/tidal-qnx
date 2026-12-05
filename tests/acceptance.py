@@ -229,10 +229,12 @@ def run(t):
           f"{storm[0]:.0f} Hz (p99 <= {storm[1]} us), {storm[3]} guard takeovers")
 
     # ---------------------------------------------------------------- 10
-    tk0 = t.state()["guard"]["takeovers"]
+    s0 = t.state()
+    tk0, h0 = s0["guard"]["takeovers"], s0["guard"]["handovers"]
     t_demote = t.now_ms()
     t.post("/api/action?do=rt_off")
-    taken = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["driving"] == 2, 3)
+    taken = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["driving"] == 2 and s["guard"]["handovers"] > h0, 3)
+    gap_starved = taken["guard"]["gap_us"] / 1000 if taken else 99
     t_taken = t.now_ms()
     time.sleep(0.5)
     degraded = loop_window(10)
@@ -246,7 +248,7 @@ def run(t):
           degraded[0] < 0.5 * storm[0] and taken is not None and "too slow" in s["guard"]["why"]
           and guard_share > 0.95 and abs(s["breath"]["vt"] - vt_model) / vt_model < 0.10 and back is not None,
           f"loop demoted to the storm's priority runs at {degraded[0]:.0f} Hz; guard took over "
-          f"{(t_taken - t_demote) / 1000:.1f} s later (\"{s['guard']['why']}\"), drove {guard_share * 100:.0f}% of "
+          f"{(t_taken - t_demote) / 1000:.1f} s later (\"{s['guard']['why']}\"; blower without a command for {gap_starved:.2f} ms at the takeover, the starved loop's last cycle included), drove {guard_share * 100:.0f}% of "
           f"the next 10 s, VTe {s['breath']['vt']:.0f} mL; control handed back after priority restored: "
           f"{back is not None}")
 
@@ -262,7 +264,7 @@ def run(t):
     s = t.wait_until(lambda s: s["driving"] == 1, 8)
     check("Without the guard a dead controller means no ventilation (and re-arming recovers)",
           pmin < 1.0 and s is not None,
-          f"airway pressure fell to {pmin:.1f} cmH2O (hardware watchdog stopped the blower); "
+          f"airway pressure fell to {pmin:.1f} cmH2O (simulated hardware watchdog stopped the blower); "
           f"re-armed guard restored ventilation: {s is not None}")
 
     # ---------------------------------------------------------------- 12
@@ -324,6 +326,21 @@ def run(t):
           f"ventd: {returned}; a restarted guard saw the loop was still too slow and took over again: "
           f"{retaken is not None}; lowest pressure {pmin:.1f} cmH2O; normal control after priority restored: "
           f"{back is not None}")
+
+    # ---------------------------------------------------------------- 15
+    baseline(t)
+    g0 = t.state()["pids"]["guard"]
+    t.post("/api/action?do=crash_guard")
+    gone = t.wait_until(lambda s: s["pids"]["guard"] == 0, 2)
+    r = t.post("/api/action?do=rogue") if gone else {}
+    s = t.wait_until(lambda s: s["pids"]["guard"] not in (0, g0), 6)
+    check("While the guard restarts, nobody else can register as the guard",
+          gone is not None and r.get("register_guard") == "EPERM" and r.get("set_owner") == "EPERM"
+          and r.get("blower_cmd_rejected") is True and s is not None,
+          f"with no guard registered, tidal-web (uid {r.get('uid')}, driver open read-only) tried: REGISTER_GUARD -> "
+          f"{r.get('register_guard')}, SET_OWNER -> {r.get('set_owner')}, blower command rejected: "
+          f"{r.get('blower_cmd_rejected')}; the restarted guard registered: {s is not None}")
+
 
     baseline(t)
     return res

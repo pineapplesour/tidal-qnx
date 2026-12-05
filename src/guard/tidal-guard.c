@@ -19,7 +19,9 @@
  *    guard hands the actuator back at the start of an exhalation.
  *  - Backup breaths use the guard's own copy of the settings, which it accepts
  *    only from the current ventd (kernel pid) and only if they pass the same
- *    validation ventd applies. Shared memory is telemetry, not input.
+ *    validation ventd applies. Settings never come from shared memory; the
+ *    breath clock, the PI integrator and the last command are read from it
+ *    (so the backup continues the same breath) and range-checked first.
  *  - Fault-lab requests from tidal-web (an unprivileged process) arrive as
  *    messages and are carried out here, only if the guard was started with -L.
  *  - If the guard itself dies, the driver notices its file descriptor close
@@ -29,6 +31,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -90,6 +93,20 @@ static pid_t spawn_ventd(int resume)
 }
 
 static char pending_log[160];      /* logged after the first backup command, not before it */
+
+/* Values shared with the controller are only hints: a controller that went
+ * wrong may have written anything there before it died. */
+static float sane_integ(void)
+{
+    float v = shm->integ;
+    return isfinite(v) ? (v > PC_IMAX ? PC_IMAX : v < -PC_IMAX ? -PC_IMAX : v) : 0.0f;
+}
+
+static float sane_cmd(const tidal_settings_t *s)
+{
+    float v = shm->last_blower_cmd, hi = s->peep_cmh2o + s->pinsp_cmh2o;
+    return isfinite(v) && v >= 0 && v <= hi ? v : s->peep_cmh2o;
+}
 
 static void takeover(uint64_t now, const char *why)
 {
@@ -164,7 +181,7 @@ int main(int argc, char **argv)
     int ventd_scoid = -1, hello_seen = 0, over_ms = 0;
     uint64_t win_start = 0;
     int win_hb = 0, slow_wins = 0, last_rate = 0;
-    float integ = 0;
+    float integ = 0, u_prev = 0;
     uint32_t seq = 0;
     if (spawn_first) ventd = spawn_ventd(0);
     LOG(SLOG2_INFO, "tidal-guard: armed (pid %d)%s%s", getpid(), restarted ? ", supervising the running controller" : "",
@@ -210,6 +227,9 @@ int main(int argc, char **argv)
                     atomic_store(&shm->guard_tick_max_us, 0);
                     atomic_store(&shm->stats_reset_ns, tidal_now_ns());
                     break;
+                case LAB_SET_PATIENT:
+                    r.status = devctl(hw_fd, DCMD_TIDAL_SET_PATIENT, &in.m.patient, sizeof in.m.patient, NULL);
+                    break;
                 case LAB_CRASH_GUARD:
                     LOG(SLOG2_WARNING, "guard: fault lab asked the guard to crash itself");
                     MsgReply(rcvid, EOK, &r, sizeof r);
@@ -241,7 +261,7 @@ int main(int argc, char **argv)
                 if (state == ST_MONITOR && armed) {
                     /* no need to wait for a heartbeat timeout: the kernel told us it is gone */
                     takeover(now, "controller process died");
-                    state = ST_BACKUP; backup_since = now; integ = shm->integ;
+                    state = ST_BACKUP; backup_since = now; integ = sane_integ(); u_prev = sane_cmd(&gset);
                     atomic_store(&shm->guard_state, state);
                     ConnectDetach(in.p.scoid);
                     break;              /* send the first backup command now, not at the next tick */
@@ -303,7 +323,7 @@ int main(int argc, char **argv)
                 takeover(now, why);
                 state = ST_BACKUP;
                 backup_since = now;
-                integ = shm->integ;
+                integ = sane_integ(); u_prev = sane_cmd(&gset);
                 if (!hb_ok && !dead_since) dead_since = now;
                 over_ms = 0;
             }
@@ -318,6 +338,7 @@ int main(int argc, char **argv)
         /* ---------------- backup ventilation ---------------- */
         atomic_store(&shm->driving, OWNER_GUARD);
         uint64_t bs = atomic_load(&shm->breath_start_ns);
+        if (bs > now || now - bs > (uint64_t)(2.0f * 60.0f / s.rate_bpm * 1e9f)) bs = 0;   /* implausible clock */
         if (bs == 0 || breath_due(&s, now, bs)) {
             atomic_store(&shm->breath_start_ns, now);
             atomic_fetch_add(&shm->breath_count, 1);
@@ -329,7 +350,7 @@ int main(int argc, char **argv)
         /* first read the sample with the previous command, then compute */
         x.cmd.owner = OWNER_GUARD;
         x.cmd.seq = ++seq;
-        x.cmd.blower_cmh2o = shm->last_blower_cmd;
+        x.cmd.blower_cmh2o = u_prev;
         devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
         shm->vol_disp += flow / 60.0f * dt * 1000.0f;
@@ -338,6 +359,7 @@ int main(int argc, char **argv)
         if (paw > s.alarm_ppeak) u = s.peep_cmh2o;          /* never push past the limit */
         if (u < 0) u = 0;
         if (u > 60) u = 60;
+        u_prev = u;
         shm->last_blower_cmd = u;
         atomic_store(&shm->breath_phase, (uint32_t)insp);
         tidal_frame_t f = { .t_ns = now, .paw = paw, .flow = flow, .vol_ml = shm->vol_disp, .target = target,

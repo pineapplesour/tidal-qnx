@@ -11,7 +11,7 @@
 - Demo video (under 3 minutes): _link added on the Devpost page_
 - Category: **Robotics & Medical**
 - Codelab: [Build a self-healing 1 kHz control loop on QNX 8.0](docs/codelab.md)
-- Acceptance test results measured on QNX 8.0: [docs/test-report.md](docs/test-report.md)
+- Acceptance test results measured on QNX 8.0: [docs/test-report.md](docs/test-report.md); authority and privilege model with the attacks run on the target: [docs/security.md](docs/security.md)
 
 ## The problem
 
@@ -28,9 +28,9 @@ QNX is used in exactly this kind of product because its microkernel gives every 
 | Monitoring | Exhaled and inspired tidal volume, peak pressure, measured PEEP, measured rate, triggered breaths |
 | Alarms | High pressure (also cuts inspiration), low exhaled VT, apnea, circuit disconnect, airway occlusion, frozen pressure sensor, controller failure |
 | Safety supervisor | `tidal-guard`: kernel death notification, 20 ms heartbeat watchdog, heartbeat-rate check (starved loop), independent over-pressure check, backup breaths that continue the breath in progress with its own validated copy of the settings, respawn, bumpless hand-back. If the guard itself dies, the driver returns the blower to the controller and a restarted guard takes over supervision |
-| Fault lab | Kill or freeze the controller, crash the guard, disconnect or kink the circuit, freeze the sensor, make the patient breathe, start a CPU + IPC storm, demote the loop's priority, disarm the guard. The web server has no root: each request is carried out by the guard, and only if the guard was started with `-L` |
+| Fault lab | Kill or freeze the controller, crash the guard, disconnect or kink the circuit, freeze the sensor, make the patient breathe, start a CPU + IPC storm, demote the loop's priority, disarm the guard. The web server has no root: each request, circuit faults included, is carried out by the guard, and only if the guard was started with `-L` |
 | Bedside screen | Pressure, flow and volume waveforms at 250 Hz, settings, alarms, loop timing histogram, process ownership, event log; served by `tidal-web` on the target |
-| Evidence | `tests/acceptance.py` drives the real system and checks 14 behaviours against numbers measured on QNX; `tests/gap_stats.py` repeats the kill 20 times; `scripts/trace-kill.sh` records a kernel trace of a takeover |
+| Evidence | `tests/acceptance.py` drives the real system and checks 15 behaviours against numbers measured on QNX; `tests/gap_stats.py` repeats the kill 20 times; `scripts/trace-kill.sh` records a kernel trace of a takeover |
 
 ## Architecture
 
@@ -57,19 +57,19 @@ flowchart LR
 
 | Process | Role | Priority | Key QNX mechanisms |
 |---|---|---|---|
-| `lungsim` | Plays the hardware: turbine blower with a 15 ms motor lag, circuit resistance, single-compartment lung (R, C, patient effort), pressure and flow sensors with noise, faults. Publishes `/dev/tidal/hw`. Arbitrates actuator ownership, measures the actuator gap of every handover, and has a 100 ms hardware watchdog that stops the blower when nobody commands it. When the guard's file is closed (the guard died), it returns the blower to the controller. | 60 | `resmgr_attach`, custom `io_devctl` and `close_ocb`, client identity from `ctp->info.pid`, timer pulse |
+| `lungsim` | Plays the hardware: turbine blower with a 15 ms motor lag, circuit resistance, single-compartment lung (R, C, patient effort), pressure and flow sensors with noise, faults. Publishes `/dev/tidal/hw`. Arbitrates actuator ownership (guard registration needs root; plant-changing commands need a write-mode open), measures the actuator gap of every handover, and has a 100 ms hardware watchdog that stops the blower when nobody commands it. When the guard's file is closed (the guard died), it returns the blower to the controller. | 60 | `resmgr_attach`, custom `io_devctl` and `close_ocb`, client identity from `ctp->info.pid`, timer pulse |
 | `ventd` | Primary controller. 1 kHz timer pulse on a fixed-priority private channel, PI pressure control, breath state machine, monitoring and alarms. Its settings live in the process (shared memory only gets a display copy); breath state lives in shared memory so a restarted ventd resumes the breath in progress. Reconnects to a restarted guard. Timer pulses that queued up while the loop could not run are dropped and counted as missed, so the controller never bursts through stale ticks. | 50 (FIFO) | `timer_create` + `SIGEV_PULSE`, `MsgReceivePulse`, `_NTO_CHF_FIXED_PRIORITY`, `devctl`, `MsgSendPulse`, `mlockall`, `slog2` |
 | `tidal-guard` | Independent supervisor. Learns of controller death from `_PULSE_CODE_DISCONNECT` (no timeout needed), of a hang from 20 ms of missing heartbeats, and of a misbehaving controller from its own over-pressure check. Takes the actuator and sends the first backup command at once, delivers backup breaths on the shared breath clock with its own settings copy (accepted only from the current ventd pid, re-validated), respawns ventd, and hands control back at the start of an exhalation once 200 ms of steady heartbeats arrive. Carries out fault-lab requests. | 55 (FIFO) | `name_attach`, disconnect pulses, `_msg_info.pid`, `posix_spawn`, `DCMD_TIDAL_SET_OWNER` |
-| `tidal-web` | Bedside screen and API. Single-threaded `poll()` HTTP server with Server-Sent Events. Opens the driver and a read-only mapping of the shared state, binds its port, keeps only the ability to use priorities up to 12, and drops root (uid 1001). Settings go to ventd by `MsgSend`, so ventd's settings thread runs at the web server's low priority while serving it; fault-lab requests go to the guard. Also hosts the load generator. | 12 (FIFO) | `name_open`, `MsgSend`, `procmgr_ability`, `setuid`, `SCHED_RR` storm threads, non-blocking sockets |
+| `tidal-web` | Bedside screen and API. Single-threaded `poll()` HTTP server with Server-Sent Events. Opens the driver read-only and maps the shared state read-only, binds its port, keeps only the ability to use priorities up to 12, and drops root (uid 1001). Settings go to ventd by `MsgSend`, so ventd's settings thread runs at the web server's low priority while serving it; fault-lab requests, including circuit faults, go to the guard. Also hosts the load generator. | 12 (FIFO) | `name_open`, `MsgSend`, `procmgr_ability`, `setuid`, `SCHED_RR` storm threads, non-blocking sockets |
 
 ### Why this needs a real-time microkernel
 
 1. **Death is a kernel event, not a guess.** When ventd dies for any reason, the kernel closes its connection to the guard's channel and delivers `_PULSE_CODE_DISCONNECT`. No timeout is involved. In the [kernel trace](docs/takeover-trace.md) the guard switches the owner 3 µs after that pulse and sends its first blower command 91 µs after it; most of the remaining time is the kernel tearing the process down. Over 20 kills the blower went 0.58 - 1.57 ms without a command (median 0.97 ms).
-2. **Isolation by process, authority by the driver.** The controller cannot take the actuator by itself. The guard registers with `lungsim` once (`DCMD_TIDAL_REGISTER_GUARD`), and `lungsim` remembers the pid the kernel attached to that message (`ctp->info.pid`). After that, only the guard may change the owner, and only the ventd pid the guard names - which the guard itself took from the kernel's `_msg_info` when ventd said hello - may command the blower. Nothing in shared memory is trusted for authority or for settings: `tidal-stat -A`, run as root, overwrites the pids in `/tidal_state` and then tries to seize the blower, and the driver answers `EPERM`, `EBUSY` and a rejected command. A guard that dies is noticed by the driver itself, through the close of its file (tests 13 and 14).
+2. **Isolation by process, authority by the driver.** The controller cannot take the actuator by itself. The guard registers with `lungsim` once (`DCMD_TIDAL_REGISTER_GUARD`, which needs root, checked from the kernel's credentials of the caller), and `lungsim` remembers the pid the kernel attached to that message (`ctp->info.pid`). After that, only the guard may change the owner, and only the ventd pid the guard names - which the guard itself took from the kernel's `_msg_info` when ventd said hello - may command the blower. Nothing in shared memory is trusted for authority or for settings: `tidal-stat -A`, run as root, overwrites the pids in `/tidal_state` and then tries to seize the blower, and the driver answers `EPERM`, `EBUSY` and a rejected command. A guard that dies is noticed by the driver itself, through the close of its file, and nobody without root can register in its place while it restarts (tests 13 - 15).
 3. **Priority travels with the message.** The dashboard can hammer the driver and ventd's settings server without starving the control loop: a server thread runs at the priority of the client it is serving, and waiting messages are queued by priority, so ventd's `devctl()` waits at most for one short request already in progress, never behind the flood. Test 9 runs CPU-bound threads plus a `devctl()` flood at priority 10 and the loop stays at 1 kHz.
-4. **Starvation is a safety event, not just a statistic.** If the loop is demoted to the storm's priority it still runs, at about a quarter of its rate (236 Hz). The guard counts heartbeats in 100 ms windows; below 800 Hz for 300 ms it takes over ("control loop too slow"), ventilates at its own priority, and hands back only after the rate is above 950 Hz again (test 10).
+4. **Starvation is a safety event, not just a statistic.** If the loop is demoted to the storm's priority it still runs, at about a quarter of its rate (231 - 236 Hz). The guard counts heartbeats in 100 ms windows; below 800 Hz for 300 ms it takes over ("control loop too slow"), ventilates at its own priority, and hands back only after the rate is above 950 Hz again (test 10).
 5. **The fallback continues the same breath.** ventd and the guard compute the target from the same shared breath clock and integrated volume, so a takeover in either direction is invisible in the pressure trace.
-6. **Least privilege is enforced by the kernel.** The bedside screen faces the network, so it gives up root after start-up: it can still read the shared state and ask for things, but the kernel refuses it a writable mapping (`EACCES`) and signals to the controller (`EPERM`), and the driver refuses it the blower. Killing, freezing or demoting the controller in the demo are requests to the guard (test 12).
+6. **Least privilege is enforced by the kernel.** The bedside screen faces the network, so it gives up root after start-up and holds the driver read-only: it can still read the shared state and ask for things, but the kernel refuses it a writable mapping (`EACCES`) and signals to the controller (`EPERM`), and the driver refuses it the blower. Every fault in the demo, circuit faults included, is a request to the guard (tests 12 and 15, [security.md](docs/security.md)).
 
 ## Results measured on QNX 8.0
 
@@ -86,11 +86,12 @@ From [docs/test-report.md](docs/test-report.md) (QNX OS 8.0, x86_64, QEMU/KVM, 2
 | Patient breathes at 22/min | Rate follows to 22/min, breaths flagged as patient-triggered |
 | Send invalid settings by message | Ti 3 s at 30/min and Pinsp 45 refused; PEEP 8 accepted and measured 8.0 |
 | CPU + IPC storm at priority 10, loop at FIFO 50 | Loop at **999 Hz** (idle 1000 Hz), 0 guard takeovers |
-| Same storm, loop demoted to priority 10 | Loop starved to **236 Hz**; the guard saw the heartbeat rate drop and took over 0.4 s later ("control loop too slow"), drove 100% of the next 10 s at VTe 542 mL, and handed back once priority was restored |
-| Disarm the guard, then kill the controller | Pressure falls to 0 (hardware watchdog stopped the blower); re-arming the guard restores ventilation |
+| Same storm, loop demoted to priority 10 | Loop starved to **231 Hz**; the guard saw the heartbeat rate drop and took over 0.2 s later ("control loop too slow"; blower without a command for 2.96 ms at that takeover, the starved loop's last slow cycle included), drove 100% of the next 10 s at VTe 541 mL, and handed back once priority was restored |
+| Disarm the guard, then kill the controller | Pressure falls to 0 (the simulated hardware watchdog in `lungsim` stopped the blower); re-arming the guard restores ventilation |
 | The web server (uid 1001) attacks | Writable mapping of `/tidal_state`: `EACCES`; signal to ventd: `EPERM`; driver: `EPERM` (set owner), `EBUSY` (register as guard), blower command rejected; ventd keeps control |
-| Crash the guard | ventd drove every sampled frame; a restarted guard registered 1.1 s later and handled the next controller kill normally |
-| Crash the guard while it covers a starved loop | The driver gave the blower back to ventd within 50 ms; the restarted guard saw the loop was still too slow and took over again; lowest pressure 5.0 cmH2O |
+| Crash the guard | ventd drove every sampled frame; a restarted guard registered 1.0 s later and handled the next controller kill normally |
+| Crash the guard while it covers a starved loop | The driver gave the blower back to ventd within 50 ms; the restarted guard saw the loop was still too slow and took over again; lowest pressure 4.9 cmH2O |
+| Try to register as the guard while it restarts | tidal-web (uid 1001, driver open read-only): `REGISTER_GUARD` and `SET_OWNER` refused with `EPERM`, blower command rejected; the restarted guard registered normally |
 | Steady state | Exhaled VT 545 mL vs 543 mL predicted by the lung model, PEEP 5.0, RR 15.0 |
 
 Timing note: QEMU runs inside a Windows/WSL2 virtual machine here, so the hypervisor occasionally withholds timer ticks from the guest (counted as "missed cycles"). Compare the conditions with each other rather than reading the absolute microseconds as a hardware result.
@@ -149,7 +150,7 @@ image/        mkqnximage snippets and the boot-time start script
 scripts/      build-image.sh, run-qemu.sh, deploy.sh, qssh, trace-kill.sh
 tools/        trace_takeover.py (kernel trace -> takeover timeline)
 tests/        acceptance.py, gap_stats.py (host-side, standard library only)
-docs/         codelab, test report, gap statistics, kernel trace, aarch64 build log, screenshots
+docs/         codelab, test report, gap statistics, kernel trace, security model, aarch64 build log, screenshots
 ```
 
 ## Limitations and what real hardware would need
@@ -157,7 +158,8 @@ docs/         codelab, test report, gap statistics, kernel trace, aarch64 build 
 - The lung and blower are a model. A real build would replace `lungsim` with a driver for a pressure sensor and a blower motor controller (for example on a Raspberry Pi 5 with an SPI/I2C sensor, written with the QNX Driver Development Kit) and keep the same `/dev/tidal/hw` interface.
 - The guard is a separate process on the same CPU, restarted by a shell loop in the start script. A product would also need an independent hardware watchdog and a separate safety processor; the 100 ms "hardware" watchdog in `lungsim` stands in for that.
 - The fault lab (`tidal-guard -L`) lets an unauthenticated web page kill the controller. That is the point of a demo and must be off anywhere else. The web server binds to `0.0.0.0` because QEMU's user-mode port forwarding needs it; use `tidal-web -b 127.0.0.1` otherwise.
-- The control-plane processes (`lungsim`, `ventd`, `tidal-guard`) still run as root; a QNX security policy (`secpol`) that gives each only the abilities it uses is the next step.
+- The control-plane processes (`lungsim`, `ventd`, `tidal-guard`) still run as root, so a root process started before the guard could register first; a QNX security policy (`secpol`) that gives each its own type and only the abilities it uses is the next step.
+- Shared memory carries the breath clock, PI integrator and last command so the guard can continue a breath; the guard range-checks them before use, but a controller that writes plausible wrong values can still shape the first backup breath.
 - No claim of IEC 60601 or IEC 62304 compliance is made. Alarm priorities and thresholds are illustrative.
 - Timing numbers come from a virtual machine. They show the behaviour of the design, not the latency of any hardware.
 
