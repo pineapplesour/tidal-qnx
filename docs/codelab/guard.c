@@ -74,7 +74,9 @@ int main(int argc, char **argv)
         if (rcvid < 0) continue;
         switch (msg.p.code) {
         case HEARTBEAT:
-            last_hb = now_ms();
+            /* count heartbeats only on the worker's own connection: anyone can
+             * open our name and send pulses, but not on the worker's scoid */
+            if (msg.p.scoid == worker_scoid) last_hb = now_ms();
             break;
         case _PULSE_CODE_DISCONNECT:
             if (msg.p.scoid == worker_scoid) {

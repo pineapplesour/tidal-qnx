@@ -144,12 +144,14 @@ name_attach_t *att = name_attach(NULL, "codelab/guard", 0);
 ...
 int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
 if (rcvid > 0) {                       /* a message: is it our worker saying hello? */
+    if (msg.hdr.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }   /* name_open() */
     if (msg.hdr.type != HELLO || info.pid != worker) { MsgError(rcvid, EPERM); continue; }
     worker_scoid = info.scoid;         /* info.pid comes from the kernel, not from the sender */
     MsgReply(rcvid, EOK, &ok, sizeof ok);
 }
 switch (msg.p.code) {                  /* pulses */
-case HEARTBEAT:              last_hb = now_ms(); break;
+case HEARTBEAT:              if (msg.p.scoid == worker_scoid) last_hb = now_ms();   /* only the worker's connection */
+                             break;
 case _PULSE_CODE_DISCONNECT: if (msg.p.scoid == worker_scoid) worker = start(argv[1]);
                              ConnectDetach(msg.p.scoid); break;
 case TICK:                   if (now_ms() - last_hb > 500) {
