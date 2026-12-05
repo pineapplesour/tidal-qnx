@@ -179,7 +179,7 @@ button{font:inherit}
 
     <section class="card" id="cFault">
       <h2>Fault lab</h2>
-      <p class="sub">Break things on purpose and watch the waveform.</p>
+      <p class="sub">Break things on purpose and watch the waveform. This page has no root: tidal-guard carries out each request.</p>
       <div class="grid2">
         <button class="act danger" onclick="act('kill')"><b>Kill controller</b><span>SIGKILL ventd mid-breath</span></button>
         <button class="act danger" onclick="act('hang')"><b>Freeze controller</b><span>SIGSTOP: alive but silent</span></button>
@@ -188,7 +188,10 @@ button{font:inherit}
         <button class="act" id="fStuck" onclick="fault('stuck')"><b>Freeze sensor</b><span>pressure sensor stuck</span></button>
         <button class="act" id="fEffort" onclick="effort()"><b>Patient breathes</b><span>spontaneous effort triggers breaths</span></button>
       </div>
-      <button class="btn sec" style="margin-top:8px" onclick="fault('none')">Clear circuit faults</button>
+      <div class="grid2" style="margin-top:8px">
+        <button class="btn sec" onclick="act('crash_guard')">Crash tidal-guard</button>
+        <button class="btn sec" onclick="fault('none')">Clear circuit faults</button>
+      </div>
     </section>
   <section class="card" id="cWho">
     <h2>Who is driving the blower?</h2>
@@ -262,12 +265,13 @@ async function apply(){
 /* ---------- actions ---------- */
 async function post(u){try{const r=await fetch(u,{method:"POST"});return await r.json();}catch(e){return {ok:false,error:String(e)}}}
 async function act(a){
+  const t0=Date.now();
   const r=await post("/api/action?do="+a);
-  const msg={kill:"Sent SIGKILL to ventd",hang:"Sent SIGSTOP to ventd",resume:"Sent SIGCONT to ventd",reset_stats:"Timing statistics reset",ack:"Alarms acknowledged",storm_on:"Storm started",storm_off:"Storm stopped",rt_on:"Control loop back to SCHED_FIFO 50",rt_off:"Control loop demoted to priority 10 (shares the CPU with the storm)",guard_on:"tidal-guard armed",guard_off:"tidal-guard disarmed"}[a]||a;
-  if(r.ok){toast(msg); if(a!=="reset_stats"&&a!=="ack") logEv(msg, a==="kill"||a==="hang"||a==="guard_off"||a==="rt_off"?"bad":"");}
-  else toast("Failed: "+a);
+  const msg={crash_guard:"tidal-guard killed itself (lab request)",kill:"Sent SIGKILL to ventd",hang:"Sent SIGSTOP to ventd",resume:"Sent SIGCONT to ventd",reset_stats:"Timing statistics reset",ack:"Alarms acknowledged",storm_on:"Storm started",storm_off:"Storm stopped",rt_on:"Control loop back to SCHED_FIFO 50",rt_off:"Control loop demoted to priority 10 (shares the CPU with the storm)",guard_on:"tidal-guard armed",guard_off:"tidal-guard disarmed"}[a]||a;
+  if(r.ok){toast(msg); if(a!=="reset_stats"&&a!=="ack") logEv(msg, a==="kill"||a==="hang"||a==="guard_off"||a==="rt_off"||a==="crash_guard"?"bad":"", t0);}
+  else toast("Failed: "+a+(r.error?" ("+r.error+")":""));
 }
-async function fault(f){const r=await post("/api/patient?fault="+f); if(r.ok){toast(f==="none"?"Circuit faults cleared":"Injected: "+f); logEv(f==="none"?"Circuit faults cleared":"Fault injected: "+f, f==="none"?"ok":"warn");}}
+async function fault(f){const t0=Date.now();const r=await post("/api/patient?fault="+f); if(r.ok){toast(f==="none"?"Circuit faults cleared":"Injected: "+f); logEv(f==="none"?"Circuit faults cleared":"Fault injected: "+f, f==="none"?"ok":"warn", t0);}}
 async function effort(){
   const on=!(st&&st.patient.effort>0);
   const r=await post("/api/patient?effort="+(on?6:0)+"&ebpm=22");
@@ -283,7 +287,9 @@ let toastT; function toast(m){const t=$("toast");t.textContent=m;t.classList.add
 
 /* ---------- event log ---------- */
 const evs=[];
-function logEv(m,c){const d=new Date();evs.unshift([d.toLocaleTimeString([], {hour12:false}),m,c||""]);if(evs.length>80)evs.pop();
+/* events carry the time they happened (an action: when it was sent), newest first */
+function logEv(m,c,t){t=t||Date.now();const e=[new Date(t).toLocaleTimeString([], {hour12:false}),m,c||"",t];
+  let i=0;while(i<evs.length&&evs[i][3]>t)i++;evs.splice(i,0,e);if(evs.length>80)evs.pop();
   $("log").innerHTML=evs.map(e=>`<div><time>${e[0]}</time><span class="e-${e[2]}">${e[1]}</span></div>`).join("");}
 function clearLog(){evs.length=0;$("log").innerHTML="";}
 
@@ -339,7 +345,7 @@ function onStatus(){
   $("fStuck").classList.toggle("on",s.patient.fault===3);
   $("fEffort").classList.toggle("on",s.patient.effort>0);
   // processes
-  $("pidLung").textContent="pid "+s.pids.lungsim; $("pidGuard").textContent="pid "+s.pids.guard; $("pidVent").textContent="pid "+s.pids.ventd;
+  $("pidLung").textContent="pid "+s.pids.lungsim; $("pidGuard").textContent=s.pids.guard?"pid "+s.pids.guard:"not running"; $("pidVent").textContent="pid "+s.pids.ventd;
   $("pVent").className="proc"+(drv===1?" own":" dead");
   $("pGuard").className="proc"+(drv===2?" ownG":"");
   // alarms
@@ -348,7 +354,9 @@ function onStatus(){
   $("almMed").classList.toggle("on",med.length>0&&!hi.length); $("almMedTxt").textContent=med.join(" · ");
   // events from diffs
   if(p){
-    if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower: ${s.guard.why||""} (actuator gap ${(s.guard.gap_us/1000).toFixed(1)} ms)`,"warn");
+    if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower: ${s.guard.why||""}`,"warn");
+    if(s.guard.handovers>p.guard.handovers) logEv(`Handover measured by the driver: blower without a command for ${(s.guard.gap_us/1000).toFixed(2)} ms`,"");
+    if(p.pids.guard&&s.pids.guard!==p.pids.guard) logEv(s.pids.guard?`tidal-guard restarted (pid ${s.pids.guard}) and re-registered with the driver`:`tidal-guard gone; blower owner now: ${["nobody","ventd","tidal-guard"][s.owner]||s.owner}`, s.pids.guard?"ok":"bad");
     if(s.guard.restarts>p.guard.restarts) logEv(`ventd respawned (pid ${s.pids.ventd})`,"");
     if(p.driving===2&&s.driving===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
     const na=a&~p.alarms, ca=p.alarms&~a;

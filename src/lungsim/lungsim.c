@@ -52,7 +52,9 @@ static float cmd_pb;         /* last accepted command */
 static uint32_t owner = OWNER_NONE;
 static uint32_t seq_applied;
 static uint32_t rejected;
-static uint64_t last_cmd_ns;
+static uint64_t last_cmd_ns;      /* hardware watchdog window */
+static uint64_t last_accept_ns;   /* time of the last accepted blower command, from anyone */
+static int handover_pending;      /* owner changed; the next accepted command closes the gap */
 static float paw_meas, flow_meas, paw_stuck;
 static uint64_t sample_ns;
 static uint32_t rng = 0x12345678u;
@@ -144,6 +146,7 @@ static void *plant_thread(void *arg)
  * memory, which a misbehaving controller could overwrite. */
 static pid_t auth_guard = -1;    /* registered by the guard itself */
 static pid_t auth_ventd = -1;    /* named by the guard when it hands control over */
+static void *guard_ocb;          /* the guard's open file: when it closes, the guard is gone */
 
 static int owner_pid(uint32_t o)
 {
@@ -175,14 +178,21 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         uint64_t now = tidal_now_ns();
         pthread_mutex_lock(&mtx);
         if (x->cmd.owner == owner && owner != OWNER_NONE && caller == owner_pid(owner)) {
-            if (last_cmd_ns && now - last_cmd_ns > 1500000ull) {
-                atomic_store(&shm->last_gap_us, (uint32_t)((now - last_cmd_ns) / 1000));
+            if (handover_pending) {
+                /* actuator gap of this handover: last command of the previous
+                 * owner -> first command of the new one */
+                if (last_accept_ns) {
+                    atomic_store(&shm->last_gap_us, (uint32_t)((now - last_accept_ns) / 1000));
+                    atomic_fetch_add(&shm->handovers, 1);
+                }
+                handover_pending = 0;
             }
             cmd_pb = x->cmd.blower_cmh2o;
             if (cmd_pb < 0) cmd_pb = 0;
             if (cmd_pb > 60) cmd_pb = 60;    /* hardware pressure relief */
             seq_applied = x->cmd.seq;
             last_cmd_ns = now;
+            last_accept_ns = now;
         } else if (x->cmd.owner != OWNER_NONE) {
             rejected++;
         }
@@ -198,11 +208,12 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         break;
     }
     case DCMD_TIDAL_REGISTER_GUARD:
-        /* first come, first served; a new guard may register only once the
-         * previous one has exited */
-        if (auth_guard > 0 && auth_guard != caller && kill(auth_guard, 0) == 0) return EBUSY;
+        /* first come, first served; a new guard may register only after the
+         * previous guard's connection has closed (see io_close_ocb) */
+        if (auth_guard > 0 && auth_guard != caller) return EBUSY;
         pthread_mutex_lock(&mtx);
         auth_guard = caller;
+        guard_ocb = ocb;
         pthread_mutex_unlock(&mtx);
         atomic_store(&shm->guard_pid, caller);
         printf("lungsim: guard registered, pid %d\n", caller);
@@ -216,6 +227,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         if (auth_guard <= 0 || caller != auth_guard) return EPERM;
         if (o->owner == OWNER_VENTD && o->ventd_pid <= 0) return EINVAL;
         pthread_mutex_lock(&mtx);
+        if (o->owner != owner) handover_pending = 1;
         owner = o->owner;
         if (o->owner == OWNER_VENTD) auth_ventd = o->ventd_pid;
         last_cmd_ns = tidal_now_ns();       /* new owner gets a fresh watchdog window */
@@ -249,6 +261,31 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
     return _RESMGR_NPARTS(1);
 }
 
+/* A process's files are closed by the kernel when it dies, so this runs when
+ * the guard exits for any reason. Fail-operational: if the guard was driving,
+ * give the blower back to the last controller it named, if that process still
+ * exists; otherwise the 100 ms hardware watchdog stops the blower as before.
+ * A restarted guard can then register again. */
+static int io_close_ocb(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb)
+{
+    if (ocb == guard_ocb) {
+        pthread_mutex_lock(&mtx);
+        pid_t old = auth_guard;
+        auth_guard = -1;
+        guard_ocb = NULL;
+        int to_ventd = owner == OWNER_GUARD && auth_ventd > 0 && kill(auth_ventd, 0) == 0;
+        if (to_ventd) { owner = OWNER_VENTD; last_cmd_ns = tidal_now_ns(); handover_pending = 1; }
+        uint32_t o = owner;
+        pthread_mutex_unlock(&mtx);
+        atomic_store(&shm->guard_pid, 0);
+        atomic_store(&shm->owner, o);
+        printf("lungsim: guard pid %d gone%s\n", old,
+               to_ventd ? ", blower returned to ventd" : o == OWNER_VENTD ? ", ventd keeps the blower" : "");
+        fflush(stdout);
+    }
+    return iofunc_close_ocb_default(ctp, reserved, ocb);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -269,6 +306,7 @@ int main(int argc, char **argv)
     static iofunc_attr_t attr;
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &cfuncs, _RESMGR_IO_NFUNCS, &iofuncs);
     iofuncs.devctl = io_devctl;
+    iofuncs.close_ocb = io_close_ocb;
     iofunc_attr_init(&attr, S_IFCHR | 0660, NULL, NULL);
 
     resmgr_attr_t rattr;

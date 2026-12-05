@@ -95,10 +95,10 @@ Do not be alarmed by the worst case. This QEMU ran inside WSL2, which is itself 
 Start three CPU hogs at priority 10 round-robin, then run the same loop twice, once above them and once among them:
 
 ```sh
-for i in 1 2 3; do on -p 10r sh -c 'while :; do :; done' & done
+pids=; for i in 1 2 3; do on -p 10r sh -c 'while :; do :; done' & pids="$pids $!"; done
 on -p 50f /tmp/tick      # loop above the load
 on -p 10r /tmp/tick      # loop at the same priority as the load
-slay -f sh               # stop the hogs (inside the VM only)
+kill $pids                # stop the hogs
 ```
 
 **Our runs (2 vCPU, three runs per row, Tidal running alongside):**
@@ -111,7 +111,7 @@ slay -f sh               # stop the hogs (inside the VM only)
 
 Yes, the loop above the hogs had *fewer* late cycles than on the idle system, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while hogs keep the CPUs awake. On real hardware with power management you would see a similar effect from CPU sleep states. What the table shows is the part that matters: running above the load, the loop's behaviour stays in the same range as with no load at all.
 
-Above the load, the hogs do not delay the loop. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
+Above the load, the number of late cycles stays in the idle range; the worst case grows (up to 4.5 ms here) because the nested hypervisor preempts the whole VM, not because of the hogs. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
 
 ## Step 4 - a supervisor that hears about crashes from the kernel (15 min)
 
@@ -142,13 +142,16 @@ if (rcvid > 0) {                       /* a message: is it our worker saying hel
 }
 switch (msg.p.code) {                  /* pulses */
 case HEARTBEAT:              last_hb = now_ms(); break;
-case _PULSE_CODE_DISCONNECT: if (msg.p.scoid == worker_scoid) worker = start(path);
+case _PULSE_CODE_DISCONNECT: if (msg.p.scoid == worker_scoid) worker = start(argv[1]);
                              ConnectDetach(msg.p.scoid); break;
-case TICK:                   if (now_ms() - last_hb > 500) kill(worker, SIGKILL); break;
+case TICK:                   if (now_ms() - last_hb > 500) {
+                                 if (worker > 0) kill(worker, SIGKILL);   /* disconnect pulse follows */
+                                 if (worker_scoid < 0) worker = start(argv[1]);   /* died before hello */
+                             } break;
 }
 ```
 
-Note the hang path: the supervisor only kills the frozen worker. The respawn then happens through the same disconnect path as a crash, so there is one recovery path to test, not two.
+Note the hang path: the supervisor only kills the frozen worker. The respawn then happens through the same disconnect path as a crash, so there is one recovery path to test, not two. The one exception is a worker that dies before it ever said hello: there is no connection to report on, so the timer path starts a new one directly.
 
 ```sh
 qcc -Vgcc_ntox86_64 -Wall -o guard docs/codelab/guard.c
@@ -177,12 +180,12 @@ worker 954399: connected
 
 Restarting a crashed controller is not enough if the machine stops in between. Tidal adds three things on top of steps 2-4; each is a few lines you can read:
 
-1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). In the acceptance test the blower is left without a command for 1.7 ms.
-2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that.
+1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). It sends its first command right away instead of waiting for its next tick; over 20 kills the blower was left without a command for 0.58 - 1.57 ms (median 0.97 ms), and a [kernel trace](takeover-trace.md) shows each step.
+2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that. And when the supervisor itself dies, the driver sees its file close (`close_ocb`) and gives the blower back to the controller.
 3. **State lives outside the process.** Breath timing, integrated volume and the controller's last command sit in shared memory, so both the backup and the respawned controller (`ventd -r`) continue the breath already in progress, and control is handed back only at the start of an exhalation after 200 ms of steady heartbeats.
 
 ## Where to go next
 
 - Run Tidal and press **Kill controller** in its dashboard: [README](../README.md#build-and-run).
 - Run `tests/acceptance.py` to see the same behaviours checked automatically.
-- Capture a kernel trace of the takeover with `tracelogger` and open it in the QNX Momentics System Profiler to see the disconnect pulse arrive.
+- Capture a kernel trace of the takeover with `tracelogger` (`scripts/trace-kill.sh` does it and prints the timeline) and open the `.kev` file in the QNX Momentics System Profiler to see the disconnect pulse arrive.

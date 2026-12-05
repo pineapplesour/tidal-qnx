@@ -6,6 +6,7 @@
  *   tidal-stat -r        reset timing statistics
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +19,7 @@ static const char *owner_name(uint32_t o)
     return o == OWNER_VENTD ? "ventd" : o == OWNER_GUARD ? "GUARD" : "none";
 }
 
-static void pct(tidal_shm_t *s, double *p50, double *p99, double *p999, uint64_t *n)
+static void pct(const tidal_shm_t *s, double *p50, double *p99, double *p999, uint64_t *n)
 {
     uint64_t h[LAT_BUCKETS], tot = 0;
     for (int i = 0; i < LAT_BUCKETS; i++) { h[i] = atomic_load(&s->lat_hist[i]); tot += h[i]; }
@@ -35,7 +36,7 @@ static void pct(tidal_shm_t *s, double *p50, double *p99, double *p999, uint64_t
     }
 }
 
-static void summary(tidal_shm_t *s)
+static void summary(const tidal_shm_t *s)
 {
     double p50, p99, p999;
     uint64_t n;
@@ -56,7 +57,7 @@ static void summary(tidal_shm_t *s)
 
 int main(int argc, char **argv)
 {
-    tidal_shm_t *s = tidal_shm_map(0);
+    const tidal_shm_t *s = tidal_shm_map_ro();      /* read-only: works without root */
     if (!s || s->magic != TIDAL_MAGIC) {
         fprintf(stderr, "tidal-stat: no shared state (is lungsim running?)\n");
         return 1;
@@ -64,9 +65,13 @@ int main(int argc, char **argv)
     int opt, watch = 0, hist = 0;
     while ((opt = getopt(argc, argv, "wHrA")) != -1) {
         if (opt == 'A') {                     /* act like a compromised process */
-            int fd = open(TIDAL_HW_PATH, O_RDWR);
+            int fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC);
             char b[256];
-            if (fd < 0) { perror(TIDAL_HW_PATH); return 1; }
+            if (fd < 0) {                     /* without root we cannot even open the driver */
+                printf("{\"ok\":true,\"blocked\":true,\"uid\":%d,\"open_driver\":\"%s\"}\n",
+                       (int)geteuid(), errno == EACCES ? "EACCES" : strerror(errno));
+                return 0;
+            }
             int ok = tidal_rogue_probe(s, fd, b, sizeof b);
             printf("%s\n", b);
             return ok ? 0 : 2;
@@ -74,11 +79,13 @@ int main(int argc, char **argv)
         if (opt == 'w') watch = 1;
         if (opt == 'H') hist = 1;
         if (opt == 'r') {
-            for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&s->lat_hist[i], 0);
-            atomic_store(&s->lat_max_ns, 0);
-            atomic_store(&s->exec_max_ns, 0);
-            atomic_store(&s->deadline_miss, 0);
-            atomic_store(&s->skipped, 0);
+            tidal_shm_t *w = tidal_shm_map(0);
+            if (!w) { perror("tidal-stat -r: shared state (needs root)"); return 1; }
+            for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&w->lat_hist[i], 0);
+            atomic_store(&w->lat_max_ns, 0);
+            atomic_store(&w->exec_max_ns, 0);
+            atomic_store(&w->deadline_miss, 0);
+            atomic_store(&w->skipped, 0);
             printf("timing statistics reset\n");
             return 0;
         }

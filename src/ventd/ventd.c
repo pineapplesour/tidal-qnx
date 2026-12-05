@@ -36,45 +36,37 @@
 
 static tidal_shm_t *shm;
 static int hw_fd = -1;
-static int guard_coid = -1;
+static _Atomic int guard_coid = -1;
 static int resume_mode;
 static slog2_buffer_t slog;
 
 #define LOG(sev, ...) do { slog2f(slog, 0, sev, __VA_ARGS__); } while (0)
 
-/* ---------- settings: seqlock between settings server and control loop ---------- */
+/* ---------- settings: seqlock between settings server and control loop ----------
+ * The controller's settings live in this process. Shared memory only gets a
+ * mirror for display, so nothing written there can change what the loop does. */
+static tidal_settings_t cur;
+static _Atomic uint32_t cur_gen;
+
 static void settings_read(tidal_settings_t *out)
 {
     uint32_t g1, g2;
     do {
-        g1 = atomic_load_explicit(&shm->settings_gen, memory_order_acquire);
-        *out = shm->settings;
+        g1 = atomic_load_explicit(&cur_gen, memory_order_acquire);
+        *out = cur;
         atomic_thread_fence(memory_order_acquire);
-        g2 = atomic_load_explicit(&shm->settings_gen, memory_order_relaxed);
+        g2 = atomic_load_explicit(&cur_gen, memory_order_relaxed);
     } while ((g1 & 1) || g1 != g2);
 }
 
 static void settings_write(const tidal_settings_t *in)
 {
-    atomic_fetch_add_explicit(&shm->settings_gen, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&cur_gen, 1, memory_order_acq_rel);
+    cur = *in;
+    atomic_fetch_add_explicit(&cur_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&shm->settings_gen, 1, memory_order_acq_rel);   /* display mirror */
     shm->settings = *in;
     atomic_fetch_add_explicit(&shm->settings_gen, 1, memory_order_release);
-}
-
-static int settings_valid(const tidal_settings_t *s)
-{
-    if (s->pinsp_cmh2o < 0 || s->pinsp_cmh2o > 40) return 0;
-    if (s->peep_cmh2o < 0 || s->peep_cmh2o > 20) return 0;
-    if (s->peep_cmh2o + s->pinsp_cmh2o > 50) return 0;
-    if (s->rate_bpm < 4 || s->rate_bpm > 40) return 0;
-    if (s->ti_s < 0.3f || s->ti_s > 3.0f) return 0;
-    if (s->ti_s > 0.8f * 60.0f / s->rate_bpm) return 0;     /* I:E must leave time to exhale */
-    if (s->trigger_lpm < 0.5f || s->trigger_lpm > 15) return 0;
-    if (s->rise_ms < 0 || s->rise_ms > 600) return 0;
-    if (s->alarm_ppeak < 10 || s->alarm_ppeak > 60) return 0;
-    if (s->alarm_vt_low_ml < 0 || s->alarm_vt_low_ml > 2000) return 0;
-    if (s->apnea_s < 5 || s->apnea_s > 60) return 0;
-    return 1;
 }
 
 /* ---------- settings server ---------- */
@@ -101,8 +93,14 @@ static void *settings_thread(void *arg)
         tidal_reply_t r = { 0 };
         switch (in.m.type) {
         case MSG_SET_SETTINGS:
-            if (!settings_valid(&in.m.settings)) { r.status = EINVAL; break; }
+            if (!tidal_settings_valid(&in.m.settings)) { r.status = EINVAL; break; }
             settings_write(&in.m.settings);
+            {   /* tell the guard, so its backup breaths use the same validated settings */
+                int gc = atomic_load(&guard_coid);
+                tidal_msg_t g = { .type = MSG_SETTINGS, .settings = in.m.settings };
+                tidal_reply_t gr;
+                if (gc >= 0) MsgSend(gc, &g, sizeof g, &gr, sizeof gr);
+            }
             LOG(SLOG2_INFO, "settings: Pinsp %.1f PEEP %.1f RR %.1f Ti %.2f",
                 in.m.settings.pinsp_cmh2o, in.m.settings.peep_cmh2o,
                 in.m.settings.rate_bpm, in.m.settings.ti_s);
@@ -121,20 +119,33 @@ static void *settings_thread(void *arg)
     return NULL;
 }
 
-/* ---------- guard connection ---------- */
-static void connect_guard(void)
+/* ---------- guard connection ----------
+ * HELLO tells the guard who we are (it reads our pid from the kernel). A fresh
+ * controller offers its settings; a respawned one asks the guard for the
+ * settings it was ventilating with. */
+static int hello_guard(int coid, int resume)
 {
-    for (int i = 0; i < 200 && guard_coid < 0; i++) {
-        guard_coid = name_open(TIDAL_GUARD_NAME, 0);
-        if (guard_coid < 0) usleep(50000);
-    }
-    if (guard_coid < 0) {
-        fprintf(stderr, "ventd: guard not found, running unsupervised\n");
-        return;
-    }
-    tidal_msg_t m = { .type = MSG_HELLO, .pid = getpid() };
+    tidal_msg_t m = { .type = MSG_HELLO, .subtype = resume ? HELLO_RESUME : HELLO_OFFER };
+    settings_read(&m.settings);
     tidal_reply_t r;
-    MsgSend(guard_coid, &m, sizeof m, &r, sizeof r);
+    if (MsgSend(coid, &m, sizeof m, &r, sizeof r) < 0) return -1;
+    if (resume && r.status == EOK && tidal_settings_valid(&r.settings)) settings_write(&r.settings);
+    return 0;
+}
+
+static void connect_guard(int tries, int resume)
+{
+    for (int i = 0; i < tries && atomic_load(&guard_coid) < 0; i++) {
+        int c = name_open(TIDAL_GUARD_NAME, 0);
+        if (c >= 0 && hello_guard(c, resume) == 0) {
+            atomic_store(&guard_coid, c);
+            LOG(SLOG2_INFO, "connected to guard");
+            return;
+        }
+        if (c >= 0) name_close(c);
+        usleep(50000);
+    }
+    if (tries > 1) fprintf(stderr, "ventd: guard not found, running unsupervised\n");
 }
 
 /* ---------- control loop ---------- */
@@ -200,6 +211,7 @@ static void *control_thread(void *arg)
     timer_settime(tid, TIMER_ABSTIME, &its, NULL);
 
     tidal_settings_t s;
+    uint32_t s_gen = atomic_load(&cur_gen);
     settings_read(&s);
     breath_acc_t b = { .last_good_ns = tidal_now_ns() };
     float u = resume_mode ? shm->last_blower_cmd : s.peep_cmh2o;
@@ -238,16 +250,16 @@ static void *control_thread(void *arg)
             double p_est = ticks ? (double)(prev_wake - t_first) / (double)ticks : (double)TIDAL_PERIOD_NS;
             double k = iv / p_est;
             uint64_t kk = k < 1.5 ? 1 : (uint64_t)(k + 0.5);
-            ticks += kk;
             if (ncyc > CAL_CYCLES && k < 0.25) {
                 /* a timer pulse that queued up while this thread could not run
                  * (e.g. demoted below a CPU storm): it is stale, so do not run a
-                 * control cycle on it - count it as a missed cycle and wait for
-                 * the next fresh tick instead of bursting through the backlog */
-                atomic_fetch_add(&shm->skipped, 1);
+                 * control cycle on it and wait for the next fresh tick instead of
+                 * bursting through the backlog. Its tick was already counted (as
+                 * missed) by the long interval before it, so count nothing here. */
                 prev_wake = now;
                 continue;
             }
+            ticks += kk;
             if (ncyc > CAL_CYCLES) {
                 if (kk > 1) atomic_fetch_add(&shm->skipped, kk - 1);
                 double d = iv - (double)kk * p_est;
@@ -273,8 +285,10 @@ static void *control_thread(void *arg)
             atomic_store(&shm->ctl_prio, cur_prio);
         }
 
-        if ((atomic_load_explicit(&shm->settings_gen, memory_order_relaxed) & 1) == 0)
+        if (atomic_load_explicit(&cur_gen, memory_order_relaxed) != s_gen) {
+            s_gen = atomic_load_explicit(&cur_gen, memory_order_relaxed);
             settings_read(&s);
+        }
 
         /* ---- I/O: command in, sample out, one message ---- */
         x.cmd.owner = was_mine ? OWNER_VENTD : OWNER_NONE;
@@ -351,7 +365,13 @@ static void *control_thread(void *arg)
         }
         was_mine = mine;
 
-        if (guard_coid >= 0) MsgSendPulse(guard_coid, PRIO_GUARD, PULSE_HEARTBEAT, (int)(seq & 0x7fffffff));
+        {
+            int gc = atomic_load(&guard_coid);
+            if (gc >= 0 && MsgSendPulse(gc, PRIO_GUARD, PULSE_HEARTBEAT, (int)(seq & 0x7fffffff)) < 0 &&
+                atomic_compare_exchange_strong(&guard_coid, &gc, -1)) {
+                ConnectDetach(gc);                  /* guard gone: main thread reconnects to its successor */
+            }
+        }
         atomic_fetch_add_explicit(&shm->cycles, 1, memory_order_relaxed);
         uint64_t exec = tidal_now_ns() - now;
         if (exec > atomic_load(&shm->exec_max_ns)) atomic_store(&shm->exec_max_ns, (uint32_t)exec);
@@ -370,7 +390,7 @@ int main(int argc, char **argv)
     slog2_register(&cfg, &slog, 0);
 
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR); if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
     if (!shm || hw_fd < 0) {
         fprintf(stderr, "ventd: lungsim not running (%s)\n", strerror(errno));
         return 1;
@@ -381,11 +401,21 @@ int main(int argc, char **argv)
 
     tidal_set_fifo(PRIO_SETTINGS);          /* main thread only waits */
     pthread_t st, ct;
+    tidal_settings_t init;
+    tidal_default_settings(&init);
+    if (resume_mode) {                      /* fallback if no guard answers: the display mirror, if sane */
+        tidal_settings_t m = shm->settings;
+        if (tidal_settings_valid(&m)) init = m;
+    }
+    settings_write(&init);
     pthread_create(&st, NULL, settings_thread, NULL);
-    connect_guard();
+    connect_guard(200, resume_mode);        /* a respawned controller takes the guard's settings */
     pthread_create(&ct, NULL, control_thread, NULL);
     printf("ventd: running (pid %d%s)\n", getpid(), resume_mode ? ", resumed" : "");
     fflush(stdout);
-    pthread_join(ct, NULL);
+    for (;;) {                              /* if the guard restarts, introduce ourselves to the new one */
+        usleep(100000);
+        if (atomic_load(&guard_coid) < 0) connect_guard(1, 0);
+    }
     return 0;
 }

@@ -109,10 +109,14 @@ def run(t):
     # kill in the middle of inspiration
     t.wait_until(lambda s: s["breath"]["phase"] == 1, 5)
     time.sleep(0.3)
+    h0 = t.state()["guard"]["handovers"]
     tkill = t.now_ms()
     t.post("/api/action?do=kill")
+    s1 = t.wait_until(lambda s: s["guard"]["handovers"] > h0, 3)
+    gap_take = s1["guard"]["gap_us"] / 1000 if s1 else 99
     back = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["guard"]["restarts"] > rs0
                         and s["driving"] == 1, 8)
+    gap_back = back["guard"]["gap_us"] / 1000 if back else 99
     time.sleep(6)
     w = t.window(tkill - 200, tkill + 4000)
     guard_frames = [f for f in w if f[6] == 2]
@@ -121,10 +125,10 @@ def run(t):
     err = lambda fr: sum(abs(f[1] - f[4]) for f in fr) / max(len(fr), 1)
     s = t.state()
     pmin, pmin_ref = min(f[1] for f in w), min((f[1] for f in ref), default=0)
-    ok = back is not None and s["guard"]["gap_us"] < 5000 and not nobody and guard_frames and \
+    ok = back is not None and gap_take < 5 and gap_back < 5 and not nobody and guard_frames and \
         pmin >= pmin_ref - 0.5 and not (s["alarms"] & 2)
     check("Kill -9 the controller mid-inspiration",
-          ok, f"actuator gap {s['guard']['gap_us']/1000:.1f} ms, guard drove for {len(guard_frames)*4} ms "
+          ok, f"actuator gap {gap_take:.2f} ms at the takeover and {gap_back:.2f} ms at the hand-back, guard drove for {len(guard_frames)*4} ms "
               f"(mean |P - target| {err(guard_frames):.2f} cmH2O vs {err(ref):.2f} under ventd), "
               f"lowest pressure {pmin:.1f} cmH2O (before the kill {pmin_ref:.1f}), "
               f"sampled frames (every 4 ms) with nobody driving: {len(nobody)}, next breath VTe {s['breath']['vt']:.0f} mL, "
@@ -266,11 +270,60 @@ def run(t):
     r = t.post("/api/action?do=rogue")
     time.sleep(1)
     s = t.state()
-    check("A process that forges the shared memory still cannot take the blower",
-          r.get("blocked") is True and s["driving"] == 1 and s["alarms"] == 0,
-          f"with guard/ventd pids overwritten in /tidal_state: SET_OWNER -> {r.get('set_owner')}, "
+    check("An unprivileged process cannot write the shared state, signal the controller or take the blower",
+          r.get("blocked") is True and r.get("uid", 0) != 0 and s["driving"] == 1 and s["alarms"] == 0,
+          f"tidal-web runs as uid {r.get('uid')}: opening /tidal_state for writing -> {r.get('shm_write')}, "
+          f"kill(ventd) -> {r.get('signal_ventd')}, SET_OWNER -> {r.get('set_owner')}, "
           f"REGISTER_GUARD -> {r.get('register_guard')}, blower command rejected: {r.get('blower_cmd_rejected')}; "
           f"ventd kept control, alarms {alarms(s)}")
+
+    # ---------------------------------------------------------------- 13
+    baseline(t)
+    s0 = t.state()
+    g0, tk0 = s0["pids"]["guard"], s0["guard"]["takeovers"]
+    tc = t.now_ms()
+    m0 = time.monotonic()
+    t.post("/api/action?do=crash_guard")
+    s1 = t.wait_until(lambda s: s["pids"]["guard"] not in (0, g0), 6)
+    t_reg = time.monotonic() - m0
+    w = t.window(tc, t.now_ms())
+    owners = {f[6] for f in w}
+    for _ in range(20):                 # the new guard knows ventd once ventd has said hello to it
+        if t.post("/api/action?do=kill").get("ok"):
+            break
+        time.sleep(0.1)
+    s2 = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["driving"] == 1 and s["guard"]["state"] == 0, 10)
+    check("The guard itself crashes: the controller keeps driving and a restarted guard supervises it",
+          s1 is not None and owners == {1} and s2 is not None and s2["guard"]["takeovers"] == tk0 + 1,
+          f"guard pid {g0} killed; a new guard (pid {s1['pids']['guard'] if s1 else '-'}) registered "
+          f"{t_reg:.1f} s later, and ventd drove every sampled frame meanwhile: {owners == {1}}; "
+          f"killing ventd afterwards: the new guard took over and handed back: {s2 is not None}")
+
+    # ---------------------------------------------------------------- 14
+    baseline(t)
+    s0 = t.state()
+    tk0 = s0["guard"]["takeovers"]
+    t.post("/api/action?do=storm_on")
+    t.post("/api/action?do=rt_off")
+    taken = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["driving"] == 2, 5)
+    g0 = t.state()["pids"]["guard"]
+    tc = t.now_ms()
+    t.post("/api/action?do=crash_guard")
+    time.sleep(0.5)
+    w = t.window(tc + 50, t.now_ms())
+    returned = bool(w) and all(f[6] == 1 for f in w)
+    retaken = t.wait_until(lambda s: s["pids"]["guard"] not in (0, g0) and s["guard"]["takeovers"] > tk0 + 1
+                           and s["driving"] == 2, 8)
+    t.post("/api/action?do=rt_on")
+    t.post("/api/action?do=storm_off")
+    back = t.wait_until(lambda s: s["driving"] == 1 and s["guard"]["state"] == 0, 10)
+    pmin = min((f[1] for f in t.window(tc, t.now_ms())), default=0)
+    check("The guard crashes while it is ventilating: the driver returns the blower to the controller",
+          taken is not None and returned and retaken is not None and back is not None and pmin > 3.5,
+          f"guard covering a starved loop was killed; within 50 ms the driver had given the blower back to "
+          f"ventd: {returned}; a restarted guard saw the loop was still too slow and took over again: "
+          f"{retaken is not None}; lowest pressure {pmin:.1f} cmH2O; normal control after priority restored: "
+          f"{back is not None}")
 
     baseline(t)
     return res

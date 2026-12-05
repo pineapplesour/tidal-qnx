@@ -17,6 +17,14 @@
  *  - If ventd is alive but hung for 2 s, the guard kills and respawns it.
  *  - Once the new controller has produced 200 ms of steady heartbeats, the
  *    guard hands the actuator back at the start of an exhalation.
+ *  - Backup breaths use the guard's own copy of the settings, which it accepts
+ *    only from the current ventd (kernel pid) and only if they pass the same
+ *    validation ventd applies. Shared memory is telemetry, not input.
+ *  - Fault-lab requests from tidal-web (an unprivileged process) arrive as
+ *    messages and are carried out here, only if the guard was started with -L.
+ *  - If the guard itself dies, the driver notices its file descriptor close
+ *    and returns the blower to the controller; a restarted guard re-registers
+ *    and resumes supervising the running controller without taking over.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -49,6 +57,8 @@ extern char **environ;
 static tidal_shm_t *shm;
 static int hw_fd = -1;
 static const char *ventd_path = "/data/tidal/bin/ventd";
+static int lab_enabled;
+static tidal_settings_t gset;            /* the guard's own validated settings */
 static slog2_buffer_t slog;
 #define LOG(sev, ...) do { slog2f(slog, 0, sev, __VA_ARGS__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
 
@@ -79,6 +89,8 @@ static pid_t spawn_ventd(int resume)
     return pid;
 }
 
+static char pending_log[160];      /* logged after the first backup command, not before it */
+
 static void takeover(uint64_t now, const char *why)
 {
     set_owner(OWNER_GUARD, 0);
@@ -87,15 +99,16 @@ static void takeover(uint64_t now, const char *why)
     atomic_store(&shm->last_takeover_ns, now);
     atomic_fetch_or(&shm->alarms, ALM_CONTROLLER);
     atomic_fetch_or(&shm->alarms_latched, ALM_CONTROLLER);
-    LOG(SLOG2_WARNING, "guard: TAKEOVER (%s) in %llu us", why,
-        (unsigned long long)((tidal_now_ns() - now) / 1000));
+    snprintf(pending_log, sizeof pending_log, "guard: TAKEOVER (%s), owner switched %llu us after detection", why,
+             (unsigned long long)((tidal_now_ns() - now) / 1000));
 }
 
 int main(int argc, char **argv)
 {
-    int opt, spawn_first = 0;
-    while ((opt = getopt(argc, argv, "sp:")) != -1) {
+    int opt, spawn_first = 0, restarted = 0;
+    while ((opt = getopt(argc, argv, "sLp:")) != -1) {
         if (opt == 's') spawn_first = 1;
+        if (opt == 'L') lab_enabled = 1;
         if (opt == 'p') ventd_path = optarg;
     }
     slog2_buffer_set_config_t cfg = { .buffer_set_name = "tidal-guard", .num_buffers = 1,
@@ -103,7 +116,7 @@ int main(int argc, char **argv)
     slog2_register(&cfg, &slog, 0);
 
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR); if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
     if (!shm || hw_fd < 0) {
         fprintf(stderr, "tidal-guard: lungsim not running\n");
         return 1;
@@ -130,12 +143,23 @@ int main(int argc, char **argv)
     struct itimerspec its = { .it_value = { 0, 1000000 }, .it_interval = { 0, 1000000 } };
     timer_settime(tid, 0, &its, NULL);
 
-    /* Hold the actuator ourselves until a controller says hello. */
-    set_owner(OWNER_GUARD, 0);
-    int state = ST_BACKUP;
+    tidal_default_settings(&gset);
+    {   /* Restarted guard: a controller may already be driving. Then do not take
+         * the blower; give it a moment to say hello and supervise from there. */
+        tidal_xfer_t x0 = { .cmd = { .owner = OWNER_NONE } };
+        devctl(hw_fd, DCMD_TIDAL_XFER, &x0, sizeof x0, NULL);
+        if (x0.out.owner == OWNER_VENTD) restarted = 1;
+    }
+    int state = restarted ? ST_MONITOR : ST_BACKUP;
+    if (!restarted) set_owner(OWNER_GUARD, 0);      /* hold the blower until a controller says hello */
+    else spawn_first = 0;
     atomic_store(&shm->guard_state, state);
+    uint64_t grace_until = restarted ? tidal_now_ns() + 1000000000ull : 0;
+    int armed = 1;
+    if (restarted) armed = atomic_load(&shm->guard_armed) != 0;     /* keep the lab state we inherit */
+    else { atomic_store(&shm->guard_armed, 1); atomic_store(&shm->want_prio, PRIO_CONTROL); }
     uint64_t prev_tick = 0;
-    uint64_t last_hb = 0, hb_since = 0, dead_since = tidal_now_ns(), backup_since = tidal_now_ns();
+    uint64_t last_hb = 0, hb_since = 0, dead_since = restarted ? 0 : tidal_now_ns(), backup_since = tidal_now_ns();
     pid_t ventd = -1;
     int ventd_scoid = -1, hello_seen = 0, over_ms = 0;
     uint64_t win_start = 0;
@@ -143,7 +167,8 @@ int main(int argc, char **argv)
     float integ = 0;
     uint32_t seq = 0;
     if (spawn_first) ventd = spawn_ventd(0);
-    LOG(SLOG2_INFO, "tidal-guard: armed (pid %d)", getpid());
+    LOG(SLOG2_INFO, "tidal-guard: armed (pid %d)%s%s", getpid(), restarted ? ", supervising the running controller" : "",
+        lab_enabled ? ", fault lab enabled" : "");
 
     union { struct _pulse p; struct _io_connect c; tidal_msg_t m; } in;
     struct _msg_info info;
@@ -153,14 +178,50 @@ int main(int argc, char **argv)
         uint64_t now = tidal_now_ns();
         if (rcvid > 0) {
             if (in.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+            tidal_reply_t r = { 0 };
             if (in.m.type == MSG_HELLO) {
                 ventd = info.pid;              /* identity from the kernel, not from the message */
                 ventd_scoid = info.scoid;
                 hello_seen = 1;
                 hb_since = 0;
-                LOG(SLOG2_INFO, "guard: hello from ventd pid %d", ventd);
+                if (in.m.subtype == HELLO_OFFER && tidal_settings_valid(&in.m.settings)) gset = in.m.settings;
+                LOG(SLOG2_INFO, "guard: hello from ventd pid %d (%s)", ventd,
+                    in.m.subtype == HELLO_RESUME ? "resuming, given the guard's settings" : "settings offered");
+            } else if (in.m.type == MSG_SETTINGS) {
+                if (info.pid != ventd) r.status = EPERM;                /* only the current controller */
+                else if (!tidal_settings_valid(&in.m.settings)) r.status = EINVAL;
+                else gset = in.m.settings;
+            } else if (in.m.type == MSG_LAB) {
+                r.status = lab_enabled ? EOK : EPERM;
+                if (lab_enabled) switch (in.m.subtype) {
+                case LAB_KILL:   r.status = ventd > 0 && kill(ventd, SIGKILL) == 0 ? EOK : ESRCH; break;
+                case LAB_HANG:   r.status = ventd > 0 && kill(ventd, SIGSTOP) == 0 ? EOK : ESRCH; break;
+                case LAB_RESUME: r.status = ventd > 0 && kill(ventd, SIGCONT) == 0 ? EOK : ESRCH; break;
+                case LAB_RT_ON:  atomic_store(&shm->want_prio, PRIO_CONTROL); break;
+                case LAB_RT_OFF: atomic_store(&shm->want_prio, PRIO_DEGRADED); break;
+                case LAB_GUARD_ON:  armed = 1; atomic_store(&shm->guard_armed, 1); break;
+                case LAB_GUARD_OFF: armed = 0; atomic_store(&shm->guard_armed, 0); break;
+                case LAB_RESET_STATS:
+                    for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&shm->lat_hist[i], 0);
+                    atomic_store(&shm->lat_max_ns, 0);
+                    atomic_store(&shm->exec_max_ns, 0);
+                    atomic_store(&shm->deadline_miss, 0);
+                    atomic_store(&shm->skipped, 0);
+                    atomic_store(&shm->guard_tick_max_us, 0);
+                    atomic_store(&shm->stats_reset_ns, tidal_now_ns());
+                    break;
+                case LAB_CRASH_GUARD:
+                    LOG(SLOG2_WARNING, "guard: fault lab asked the guard to crash itself");
+                    MsgReply(rcvid, EOK, &r, sizeof r);
+                    kill(getpid(), SIGKILL);
+                    break;
+                default: r.status = ENOSYS;
+                }
+                if (r.status == EOK) LOG(SLOG2_INFO, "guard: fault lab request %d from pid %d", in.m.subtype, info.pid);
+            } else {
+                r.status = ENOSYS;
             }
-            tidal_reply_t r = { 0 };
+            r.settings = gset;
             MsgReply(rcvid, EOK, &r, sizeof r);
             continue;
         }
@@ -174,14 +235,16 @@ int main(int argc, char **argv)
         case _PULSE_CODE_DISCONNECT:
             /* The kernel tells us a client connection died: if it was ventd, it is gone. */
             if (in.p.scoid == ventd_scoid) {
-                LOG(SLOG2_WARNING, "guard: ventd (pid %d) connection lost", ventd);
+                snprintf(pending_log, sizeof pending_log, "guard: ventd (pid %d) connection lost", ventd);
                 ventd = -1; ventd_scoid = -1; hello_seen = 0; last_hb = 0;
                 if (!dead_since) dead_since = now;
-                if (state == ST_MONITOR && atomic_load(&shm->guard_armed)) {
+                if (state == ST_MONITOR && armed) {
                     /* no need to wait for a heartbeat timeout: the kernel told us it is gone */
                     takeover(now, "controller process died");
                     state = ST_BACKUP; backup_since = now; integ = shm->integ;
                     atomic_store(&shm->guard_state, state);
+                    ConnectDetach(in.p.scoid);
+                    break;              /* send the first backup command now, not at the next tick */
                 }
             }
             ConnectDetach(in.p.scoid);
@@ -193,13 +256,15 @@ int main(int argc, char **argv)
         }
 
         /* ---------------- 1 kHz watchdog tick ---------------- */
-        int armed = atomic_load(&shm->guard_armed);
-        tidal_settings_t s = shm->settings;          /* small race is harmless for backup */
+        tidal_settings_t s = gset;
         tidal_xfer_t x = { .cmd = { .owner = OWNER_NONE } };
+        if (prev_tick && (now - prev_tick) / 1000 > atomic_load(&shm->guard_tick_max_us))
+            atomic_store(&shm->guard_tick_max_us, (uint32_t)((now - prev_tick) / 1000));
         float dt = prev_tick ? (float)(now - prev_tick) / 1e9f : 0.001f;
         if (dt > 0.005f) dt = 0.005f;
         prev_tick = now;
         int hb_ok = hello_seen && last_hb && (now - last_hb) <= HB_TIMEOUT_NS;
+        if (grace_until && (hb_ok || now > grace_until)) grace_until = 0;
         /* heartbeat rate over 100 ms windows: a loop that is alive but starved of
          * CPU still sends heartbeats, just too few of them */
         if (!win_start) win_start = now;
@@ -214,6 +279,11 @@ int main(int argc, char **argv)
         if (state == ST_MONITOR) {
             devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);   /* read-only sample */
             if (x.out.paw_cmh2o > s.alarm_ppeak + OVERPRESSURE_MARGIN) over_ms++; else over_ms = 0;
+            if (grace_until) {                 /* restarted guard waiting for the controller's hello */
+                atomic_store(&shm->driving, x.out.owner);
+                atomic_store(&shm->guard_state, state);
+                continue;
+            }
             atomic_store(&shm->driving, hb_ok ? OWNER_VENTD : OWNER_NONE);
             if (!hb_ok) {
                 /* Nobody is driving (only possible while disarmed): keep recording what
@@ -238,6 +308,10 @@ int main(int argc, char **argv)
                 over_ms = 0;
             }
             atomic_store(&shm->guard_state, state);
+            if (state == ST_MONITOR && pending_log[0]) {
+                LOG(SLOG2_WARNING, "%s", pending_log);
+                pending_log[0] = 0;
+            }
             continue;
         }
 
@@ -270,6 +344,10 @@ int main(int argc, char **argv)
                             .phase = (uint16_t)insp, .owner = OWNER_GUARD,
                             .alarms = atomic_load(&shm->alarms) };
         tidal_push_frame(shm, &f);
+        if (pending_log[0]) {
+            LOG(SLOG2_WARNING, "%s", pending_log);
+            pending_log[0] = 0;
+        }
 
         /* recovery management */
         if (!hb_ok) {

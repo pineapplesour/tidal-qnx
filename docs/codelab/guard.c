@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <stdint.h>
 #include <sys/dispatch.h>
@@ -28,7 +29,11 @@ static pid_t start(char *path)
 {
     pid_t pid;
     char *argv[] = { path, NULL };
-    posix_spawn(&pid, path, NULL, NULL, argv, environ);
+    int r = posix_spawn(&pid, path, NULL, NULL, argv, environ);
+    if (r != 0) {                       /* never use pid after a failed spawn: kill(-1) hits everything */
+        printf("guard: cannot start %s: %s\n", path, strerror(r));
+        return -1;
+    }
     printf("guard: started %s pid %d\n", path, pid);
     return pid;
 }
@@ -82,8 +87,11 @@ int main(int argc, char **argv)
             break;
         case TICK:
             if (now_ms() - last_hb > 500) {
-                printf("guard: no heartbeat for 500 ms -> kill %d\n", worker);
-                kill(worker, SIGKILL);                    /* the disconnect pulse will follow */
+                if (worker > 0) {
+                    printf("guard: no heartbeat for 500 ms -> kill %d\n", worker);
+                    kill(worker, SIGKILL);                /* the disconnect pulse will follow ... */
+                }
+                if (worker_scoid < 0) worker = start(argv[1]);  /* ... unless it died before hello */
                 last_hb = now_ms();
             }
             break;

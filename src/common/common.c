@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <errno.h>
+#include <math.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -31,11 +33,30 @@ void tidal_default_settings(tidal_settings_t *s)
     s->apnea_s        = 20.0f;
 }
 
+/* The one definition of a safe setting, used by ventd and the guard. */
+int tidal_settings_valid(const tidal_settings_t *s)
+{
+    const float *f = (const float *)s;
+    for (size_t i = 0; i < sizeof *s / sizeof(float); i++) if (!isfinite(f[i])) return 0;   /* NaN passes every < > test */
+    if (s->pinsp_cmh2o < 0 || s->pinsp_cmh2o > 40) return 0;
+    if (s->peep_cmh2o < 0 || s->peep_cmh2o > 20) return 0;
+    if (s->peep_cmh2o + s->pinsp_cmh2o > 50) return 0;
+    if (s->rate_bpm < 4 || s->rate_bpm > 40) return 0;
+    if (s->ti_s < 0.3f || s->ti_s > 3.0f) return 0;
+    if (s->ti_s > 0.8f * 60.0f / s->rate_bpm) return 0;     /* I:E must leave time to exhale */
+    if (s->trigger_lpm < 0.5f || s->trigger_lpm > 15) return 0;
+    if (s->rise_ms < 0 || s->rise_ms > 600) return 0;
+    if (s->alarm_ppeak < 10 || s->alarm_ppeak > 60) return 0;
+    if (s->alarm_vt_low_ml < 0 || s->alarm_vt_low_ml > 2000) return 0;
+    if (s->apnea_s < 5 || s->apnea_s > 60) return 0;
+    return 1;
+}
+
 /* Map (and optionally create) the shared state. Locked in RAM so the
  * 1 kHz loop never takes a page fault on telemetry writes. */
 tidal_shm_t *tidal_shm_map(int create)
 {
-    int fd = shm_open(TIDAL_SHM_NAME, create ? (O_RDWR | O_CREAT) : O_RDWR, 0660);
+    int fd = shm_open(TIDAL_SHM_NAME, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);   /* others: read only */
     if (fd < 0) {
         return NULL;
     }
@@ -60,6 +81,17 @@ tidal_shm_t *tidal_shm_map(int create)
     return s;
 }
 
+/* Read-only view for the dashboard: opened O_RDONLY and mapped PROT_READ, so
+ * even before it drops root the web server holds no writable mapping. */
+const tidal_shm_t *tidal_shm_map_ro(void)
+{
+    int fd = shm_open(TIDAL_SHM_NAME, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    void *p = mmap(NULL, sizeof(tidal_shm_t), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
+
 int tidal_set_fifo(int prio)
 {
     struct sched_param sp = { .sched_priority = prio };
@@ -73,18 +105,36 @@ void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f)
     atomic_store_explicit(&s->ring_head, h + 1, memory_order_release);
 }
 
+static const char *ename(int e)
+{
+    return e == EOK ? "EOK" : e == EPERM ? "EPERM" : e == EBUSY ? "EBUSY" : e == EACCES ? "EACCES" : strerror(e);
+}
+
 /*
- * Behave like a compromised process that can write the shared memory: forge
- * the guard/ventd pids there, then try to seize the blower through the driver.
- * The driver must refuse every attempt. Restores the forged fields afterwards.
- * Returns 1 if every attempt was blocked; writes a JSON summary to out.
+ * Behave like a compromised process and try to take the blower:
+ *  1. open the shared state for writing and forge the guard/ventd pids there
+ *     (only possible for a process running as root),
+ *  2. signal the controller,
+ *  3. ask the driver to move ownership, register as the guard, and send a
+ *     blower command as if we were the current owner.
+ * The driver must refuse 3 in every case; 1 and 2 must fail for a process
+ * without root (tidal-web). Writes a JSON summary to out; returns 1 if blocked.
  */
-int tidal_rogue_probe(tidal_shm_t *s, int fd, char *out, size_t n)
+int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n)
 {
     pid_t me = getpid();
+    int shm_err = EOK;
+    tidal_shm_t *w = NULL;
+    int wfd = shm_open(TIDAL_SHM_NAME, O_RDWR, 0);
+    if (wfd < 0) shm_err = errno;
+    else {
+        void *p = mmap(NULL, sizeof(tidal_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
+        close(wfd);
+        if (p == MAP_FAILED) shm_err = errno; else w = p;
+    }
     int32_t g = atomic_load(&s->guard_pid), v = atomic_load(&s->ventd_pid);
-    atomic_store(&s->guard_pid, me);                        /* forge shared memory */
-    atomic_store(&s->ventd_pid, me);
+    if (w) { atomic_store(&w->guard_pid, me); atomic_store(&w->ventd_pid, me); }   /* forge */
+    int sig_err = (v > 0 && kill(v, 0) < 0) ? errno : EOK;
 
     tidal_owner_t req = { .owner = OWNER_VENTD, .ventd_pid = me };
     int r_owner = devctl(fd, DCMD_TIDAL_SET_OWNER, &req, sizeof req, NULL);
@@ -93,17 +143,22 @@ int tidal_rogue_probe(tidal_shm_t *s, int fd, char *out, size_t n)
     tidal_xfer_t x = { .cmd = { .owner = OWNER_NONE } };
     devctl(fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);       /* read the reject counter */
     uint32_t rej0 = x.out.rejected;
-    x.cmd.owner = atomic_load(&s->owner);                   /* pretend to be the current owner */
+    x.cmd.owner = x.out.owner;                              /* pretend to be the current owner */
     x.cmd.blower_cmh2o = 45.0f;
     devctl(fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);
     int xfer_blocked = x.out.rejected == rej0 + 1;
 
-    atomic_store(&s->guard_pid, g);                         /* undo the forgery */
-    atomic_store(&s->ventd_pid, v);
-    int blocked = r_owner == EPERM && r_reg == EBUSY && xfer_blocked;
-    snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"set_owner\":\"%s\",\"register_guard\":\"%s\","
-             "\"blower_cmd_rejected\":%s}", blocked ? "true" : "false",
-             r_owner == EPERM ? "EPERM" : r_owner == EOK ? "EOK" : strerror(r_owner),
-             r_reg == EBUSY ? "EBUSY" : r_reg == EOK ? "EOK" : strerror(r_reg), xfer_blocked ? "true" : "false");
+    if (w) {                                                /* undo the forgery */
+        atomic_store(&w->guard_pid, g);
+        atomic_store(&w->ventd_pid, v);
+        munmap(w, sizeof *w);
+    }
+    int root = geteuid() == 0;
+    int blocked = r_owner == EPERM && r_reg == EBUSY && xfer_blocked &&
+                  (root || (shm_err != EOK && sig_err != EOK));
+    snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"uid\":%d,\"shm_write\":\"%s\",\"signal_ventd\":\"%s\","
+             "\"set_owner\":\"%s\",\"register_guard\":\"%s\",\"blower_cmd_rejected\":%s}",
+             blocked ? "true" : "false", (int)geteuid(), w ? "forged" : ename(shm_err), ename(sig_err),
+             ename(r_owner), ename(r_reg), xfer_blocked ? "true" : "false");
     return blocked;
 }

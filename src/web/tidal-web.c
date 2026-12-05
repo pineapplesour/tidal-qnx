@@ -8,7 +8,13 @@
  *   POST /api/settings  ?pinsp=&peep=&rate=&ti=&trig=&rise=&ppeak=&vtlow=&apnea=
  *   POST /api/patient   ?r=&c=&effort=&ebpm=&fault=none|disconnect|occlusion|stuck
  *   POST /api/action    ?do=kill|hang|resume|storm_on|storm_off|rt_on|rt_off|
- *                           guard_on|guard_off|ack|reset_stats|rogue
+ *                           guard_on|guard_off|ack|reset_stats|rogue|crash_guard
+ *
+ * Least privilege: the server opens the driver and a read-only mapping of the
+ * shared state, binds its port, then drops root (uid TIDAL_WEB_UID). It cannot
+ * write shared memory or signal the controller; fault-lab actions are requests
+ * to tidal-guard, which carries them out only if it was started with -L.
+ * Bind address: -b ADDR (default 0.0.0.0, needed behind QEMU port forwarding).
  *
  * Settings go to ventd by MsgSend() (QNX priority inheritance: ventd's settings
  * thread runs at this low priority while it handles the request, so a busy
@@ -31,6 +37,7 @@
 #include <netinet/tcp.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/procmgr.h>
 #include <sys/socket.h>
 #include <sys/syspage.h>
 #include "tidal.h"
@@ -51,7 +58,10 @@ typedef struct {
     int pushes;
 } client_t;
 
-static tidal_shm_t *shm;
+static const tidal_shm_t *shm;           /* read-only mapping */
+static _Atomic uint32_t storm_threads;
+static int guard_coid = -1;
+static const char *bind_addr = "0.0.0.0";
 static int hw_fd = -1;
 static int vent_coid = -1;
 static client_t cl[MAX_CLIENTS];
@@ -72,7 +82,7 @@ static void *storm_spin(void *arg)
     while (atomic_load(&storm_on)) {
         for (int i = 0; i < 100000; i++) x += (uint64_t)i * 2654435761u;
     }
-    atomic_fetch_sub(&shm->storm_threads, 1);
+    atomic_fetch_sub(&storm_threads, 1);
     return NULL;
 }
 
@@ -82,13 +92,11 @@ static void *storm_ipc(void *arg)
     pthread_setname_np(0, "storm-devctl");
     struct sched_param sp = { .sched_priority = PRIO_STORM };
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
-    int fd = open(TIDAL_HW_PATH, O_RDWR);
     tidal_patient_t p;
-    while (atomic_load(&storm_on) && fd >= 0) {
-        devctl(fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);   /* flood the driver */
+    while (atomic_load(&storm_on)) {
+        devctl(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);   /* flood the driver */
     }
-    if (fd >= 0) close(fd);
-    atomic_fetch_sub(&shm->storm_threads, 1);
+    atomic_fetch_sub(&storm_threads, 1);
     return NULL;
 }
 
@@ -99,10 +107,10 @@ static void storm_set(int on)
         int ncpu = _syspage_ptr->num_cpu;
         storm_n = 0;
         for (int i = 0; i < ncpu + 1 && storm_n < 7; i++) {
-            atomic_fetch_add(&shm->storm_threads, 1);
+            atomic_fetch_add(&storm_threads, 1);
             pthread_create(&storm_th[storm_n++], NULL, storm_spin, NULL);
         }
-        atomic_fetch_add(&shm->storm_threads, 1);
+        atomic_fetch_add(&storm_threads, 1);
         pthread_create(&storm_th[storm_n++], NULL, storm_ipc, NULL);
     } else if (!on && atomic_load(&storm_on)) {
         atomic_store(&storm_on, 0);
@@ -188,9 +196,9 @@ static int status_json(char *b, size_t n)
         "\"patient\":{\"r\":%.1f,\"c\":%.1f,\"effort\":%.1f,\"ebpm\":%.0f,\"fault\":%u},"
         "\"breath\":{\"vt\":%.0f,\"vti\":%.0f,\"ppeak\":%.1f,\"peep\":%.1f,\"rr\":%.1f,\"count\":%u,\"trig\":%u,\"phase\":%u},"
         "\"alarms\":%u,\"latched\":%u,\"owner\":%u,\"driving\":%u,\"guard\":{\"armed\":%u,\"state\":%u,"
-        "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"why\":\"%s\",\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
+        "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"handovers\":%u,\"why\":\"%s\",\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
         "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d},"
-        "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
+        "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"guard_tick_max_us\":%u,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
         "\"ctl_prio\":%u,\"storm\":%u,\"hist\":[",
         (unsigned long long)(now / 1000000ull),
         s.pinsp_cmh2o, s.peep_cmh2o, s.rate_bpm, s.ti_s, s.trigger_lpm, s.rise_ms,
@@ -200,14 +208,14 @@ static int status_json(char *b, size_t n)
         atomic_load(&shm->breath_count), atomic_load(&shm->breath_triggered), atomic_load(&shm->breath_phase),
         atomic_load(&shm->alarms), atomic_load(&shm->alarms_latched), atomic_load(&shm->owner), atomic_load(&shm->driving),
         atomic_load(&shm->guard_armed), atomic_load(&shm->guard_state),
-        atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us), why,
+        atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us), atomic_load(&shm->handovers), why,
         atomic_load(&shm->last_takeover_ns) ? (long long)((now - atomic_load(&shm->last_takeover_ns)) / 1000000) : -1LL,
         atomic_load(&shm->last_handback_ns) ? (long long)((now - atomic_load(&shm->last_handback_ns)) / 1000000) : -1LL,
         atomic_load(&shm->ventd_pid), atomic_load(&shm->guard_pid), atomic_load(&shm->lungsim_pid),
         (unsigned long long)atomic_load(&shm->cycles), (unsigned long long)atomic_load(&shm->deadline_miss),
-        (unsigned long long)atomic_load(&shm->skipped), atomic_load(&shm->period_ps) / 1e6,
+        (unsigned long long)atomic_load(&shm->skipped), atomic_load(&shm->guard_tick_max_us), atomic_load(&shm->period_ps) / 1e6,
         atomic_load(&shm->lat_max_ns) / 1000.0, atomic_load(&shm->exec_max_ns) / 1000.0,
-        atomic_load(&shm->ctl_prio), atomic_load(&shm->storm_threads));
+        atomic_load(&shm->ctl_prio), atomic_load(&storm_threads));
     for (int i = 0; i < LAT_BUCKETS && o < (int)n - 32; i++)
         o += snprintf(b + o, n - o, "%s%llu", i ? "," : "", (unsigned long long)atomic_load(&shm->lat_hist[i]));
     o += snprintf(b + o, n - o, "]}}");
@@ -222,6 +230,22 @@ static int vent_send(tidal_msg_t *m, tidal_reply_t *r)
         if (MsgSend(vent_coid, m, sizeof *m, r, sizeof *r) >= 0) return r->status;
         name_close(vent_coid);          /* ventd was restarted: reconnect once */
         vent_coid = -1;
+    }
+    return EIO;
+}
+
+/* fault-lab request to tidal-guard (the only process allowed to carry it out) */
+static int lab(int what)
+{
+    tidal_msg_t m = { .type = MSG_LAB, .subtype = (uint16_t)what };
+    tidal_reply_t r = { 0 };
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (guard_coid < 0) guard_coid = name_open(TIDAL_GUARD_NAME, 0);
+        if (guard_coid < 0) return ENOENT;
+        if (MsgSend(guard_coid, &m, sizeof m, &r, sizeof r) >= 0) return r.status;
+        if (what == LAB_CRASH_GUARD) return EOK;
+        name_close(guard_coid);         /* guard was restarted: reconnect once */
+        guard_coid = -1;
     }
     return EIO;
 }
@@ -269,19 +293,25 @@ static void handle_action(int fd, const char *q)
 {
     char a[24] = "";
     qget(q, "do", a, sizeof a);
-    pid_t v = atomic_load(&shm->ventd_pid);
     int ok = 1;
-    if (!strcmp(a, "kill")) ok = v > 0 && kill(v, SIGKILL) == 0;
-    else if (!strcmp(a, "hang")) ok = v > 0 && kill(v, SIGSTOP) == 0;
-    else if (!strcmp(a, "resume")) ok = v > 0 && kill(v, SIGCONT) == 0;
-    else if (!strcmp(a, "storm_on")) storm_set(1);
+    static const struct { const char *name; int what; } labs[] = {
+        { "kill", LAB_KILL }, { "hang", LAB_HANG }, { "resume", LAB_RESUME },
+        { "rt_on", LAB_RT_ON }, { "rt_off", LAB_RT_OFF }, { "guard_on", LAB_GUARD_ON },
+        { "guard_off", LAB_GUARD_OFF }, { "reset_stats", LAB_RESET_STATS }, { "crash_guard", LAB_CRASH_GUARD } };
+    int what = 0;
+    for (size_t i = 0; i < sizeof labs / sizeof labs[0]; i++) if (!strcmp(a, labs[i].name)) what = labs[i].what;
+    if (what) {
+        int st = lab(what);
+        char b[96];
+        int n = snprintf(b, sizeof b, "{\"ok\":%s,\"error\":\"%s\"}", st == EOK ? "true" : "false",
+                         st == EOK ? "" : st == EPERM ? "fault lab disabled in tidal-guard" : strerror(st));
+        reply(fd, st == EOK ? "200 OK" : "403 Forbidden", "application/json", b, (size_t)n);
+        return;
+    }
+    if (!strcmp(a, "storm_on")) storm_set(1);
     else if (!strcmp(a, "storm_off")) storm_set(0);
-    else if (!strcmp(a, "rt_on")) atomic_store(&shm->want_prio, PRIO_CONTROL);
-    else if (!strcmp(a, "rt_off")) atomic_store(&shm->want_prio, PRIO_DEGRADED);
-    else if (!strcmp(a, "guard_on")) atomic_store(&shm->guard_armed, 1);
-    else if (!strcmp(a, "guard_off")) atomic_store(&shm->guard_armed, 0);
     else if (!strcmp(a, "rogue")) {
-        char b[256];
+        char b[320];
         tidal_rogue_probe(shm, hw_fd, b, sizeof b);
         reply(fd, "200 OK", "application/json", b, strlen(b));
         return;
@@ -289,13 +319,6 @@ static void handle_action(int fd, const char *q)
         tidal_msg_t m = { .type = MSG_ACK_ALARMS };
         tidal_reply_t r;
         ok = vent_send(&m, &r) == EOK;
-    } else if (!strcmp(a, "reset_stats")) {
-        for (int i = 0; i < LAT_BUCKETS; i++) atomic_store(&shm->lat_hist[i], 0);
-        atomic_store(&shm->lat_max_ns, 0);
-        atomic_store(&shm->exec_max_ns, 0);
-        atomic_store(&shm->deadline_miss, 0);
-        atomic_store(&shm->skipped, 0);
-        atomic_store(&shm->stats_reset_ns, tidal_now_ns());
     } else ok = 0;
     const char *b = ok ? "{\"ok\":true}" : "{\"ok\":false}";
     reply(fd, ok ? "200 OK" : "400 Bad Request", "application/json", b, strlen(b));
@@ -376,24 +399,41 @@ static void push_stream(client_t *c)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "p:")) != -1) if (opt == 'p') port = atoi(optarg);
+    while ((opt = getopt(argc, argv, "p:b:")) != -1) {
+        if (opt == 'p') port = atoi(optarg);
+        if (opt == 'b') bind_addr = optarg;
+    }
     signal(SIGPIPE, SIG_IGN);
-    for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR); if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map_ro(); if (!shm) usleep(50000); }
+    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
     if (!shm || hw_fd < 0) { fprintf(stderr, "tidal-web: lungsim not running\n"); return 1; }
     tidal_set_fifo(PRIO_WEB);
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_ANY };
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0 || listen(ls, 16) < 0) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (inet_pton(AF_INET, bind_addr, &a.sin_addr) != 1 ||
+        bind(ls, (struct sockaddr *)&a, sizeof a) < 0 || listen(ls, 16) < 0) {
         perror("tidal-web: bind");
         return 1;
     }
+    /* Everything privileged is done: keep only the right to use real-time
+     * priorities (for the storm demo, at most PRIO_WEB), then drop root. */
+    if (getuid() == 0) {
+        if (procmgr_ability(0, PROCMGR_ADN_NONROOT | PROCMGR_AOP_ALLOW | PROCMGR_AOP_SUBRANGE | PROCMGR_AOP_LOCK |
+                               PROCMGR_AID_PRIORITY, (uint64_t)1, (uint64_t)PRIO_WEB,
+                            PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AID_SPAWN_SETUID,
+                            PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AID_SETUID,
+                            PROCMGR_AID_EOL) != EOK ||
+            setgid(TIDAL_WEB_UID) < 0 || setuid(TIDAL_WEB_UID) < 0) {
+            perror("tidal-web: dropping root");
+            return 1;
+        }
+    }
     fcntl(ls, F_SETFL, O_NONBLOCK);
     for (int i = 0; i < MAX_CLIENTS; i++) cl[i].fd = -1;
-    printf("tidal-web: http://0.0.0.0:%d/\n", port);
+    printf("tidal-web: http://%s:%d/ (uid %d)\n", bind_addr, port, (int)getuid());
     fflush(stdout);
 
     uint64_t next_push = tidal_now_ns() + PUSH_NS;

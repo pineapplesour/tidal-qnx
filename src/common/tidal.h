@@ -129,7 +129,8 @@ typedef struct {
 #define TIDAL_MAGIC 0x7d1a1001u
     uint32_t version;
 
-    /* settings (written by ventd settings server, read by everyone) */
+    /* settings mirror for display (ventd and the guard each keep their own
+     * validated copy; nothing reads this back to control the blower) */
     tidal_settings_t settings;
     _Atomic uint32_t settings_gen;
 
@@ -142,7 +143,11 @@ typedef struct {
     _Atomic uint32_t restarts;
     _Atomic uint64_t last_takeover_ns;
     _Atomic uint64_t last_handback_ns;
-    _Atomic uint32_t last_gap_us;     /* actuator gap seen by plant around last takeover */
+    _Atomic uint32_t last_gap_us;     /* actuator gap of the last handover: previous owner's last
+                                       * command -> new owner's first command (measured in lungsim) */
+    _Atomic uint32_t handovers;       /* number of measured handovers */
+    _Atomic uint32_t guard_tick_max_us; /* longest interval between the guard's own 1 kHz ticks
+                                       * since the last stats reset (a long one = the VM was paused) */
     char takeover_why[48];            /* reason for the last takeover (guard writes, web reads) */
 
     /* breath state shared so a restarted controller resumes the same breath */
@@ -189,8 +194,19 @@ enum {
     MSG_SET_SETTINGS = TIDAL_MSG_TYPE + 1,
     MSG_GET_SETTINGS,
     MSG_ACK_ALARMS,
-    MSG_HELLO,                      /* ventd -> guard: I am alive, here is my pid */
+    MSG_HELLO,                      /* ventd -> guard: I am alive (identity = kernel's sender pid) */
+    MSG_SETTINGS,                   /* ventd -> guard: settings I just validated and applied */
+    MSG_LAB,                        /* tidal-web -> guard: fault-lab request (subtype = enum below) */
 };
+enum { HELLO_OFFER = 0,             /* "use my settings" (fresh start, or a new guard) */
+       HELLO_RESUME = 1 };          /* "give me yours" (respawned controller) */
+enum { LAB_KILL = 1, LAB_HANG, LAB_RESUME, LAB_RT_ON, LAB_RT_OFF,
+       LAB_GUARD_ON, LAB_GUARD_OFF, LAB_RESET_STATS, LAB_CRASH_GUARD };
+
+/* tidal-web drops root and runs as this uid: it can read the shared state and
+ * talk to the guard and the driver, but it cannot write shared memory or
+ * signal the controller. */
+#define TIDAL_WEB_UID 1001
 typedef struct {
     uint16_t type;
     uint16_t subtype;
@@ -208,10 +224,12 @@ typedef struct {
 
 /* helpers implemented in common.c */
 tidal_shm_t *tidal_shm_map(int create);
+const tidal_shm_t *tidal_shm_map_ro(void);
+int  tidal_settings_valid(const tidal_settings_t *s);
 uint64_t tidal_now_ns(void);
 void tidal_default_settings(tidal_settings_t *s);
 int  tidal_set_fifo(int prio);
 void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f);
-int tidal_rogue_probe(tidal_shm_t *s, int fd, char *out, size_t n);
+int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n);
 
 #endif
