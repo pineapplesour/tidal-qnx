@@ -17,20 +17,20 @@
 
 A mechanical ventilator is a closed control loop with a person inside it. A modern turbine ventilator adjusts blower pressure hundreds to thousands of times per second, and the failure that matters most is not a wrong number but a loop that stops: a crashed task, a hung driver call, a priority mistake that lets the UI starve the controller. On a monolithic system any of those can take ventilation down with it.
 
-QNX is used in exactly this kind of product because its microkernel gives every driver and service its own address space, and because message passing carries priority with it. Tidal is a concrete, measurable answer to one question: **if the main controller dies in the middle of a breath, how long is the blower left without a command, and does the patient notice?** On QNX 8.0 in QEMU the answer we measure is 1.7 to 2.8 ms across our test runs (a normal control cycle is 1 ms), with the airway pressure trace continuous across the takeover.
+QNX is used in exactly this kind of product because its microkernel gives every driver and service its own address space, and because message passing carries priority with it. Tidal is a concrete, measurable answer to one question: **if the main controller dies in the middle of a breath, how long is the blower left without a command, and does the patient notice?** On QNX 8.0 in QEMU the answer in the attached test run is 1.7 ms (a normal control cycle is 1 ms), and airway pressure never drops below PEEP during the takeover.
 
 ## What it does
 
 | | |
 |---|---|
 | Ventilation mode | Pressure control, assist/control (PC-A/C): inspiratory pressure, PEEP, rate, inspiratory time, rise time, flow trigger |
-| Control loop | 1 kHz timer pulse, PI + circuit feed-forward, one `devctl()` round trip per cycle (command in, sample out) |
+| Control loop | 1 kHz timer pulse, PI + bounded circuit feed-forward with anti-windup, blower never commanded below PEEP, one `devctl()` round trip per cycle (command in, sample out) |
 | Monitoring | Exhaled and inspired tidal volume, peak pressure, measured PEEP, measured rate, triggered breaths |
 | Alarms | High pressure (also cuts inspiration), low exhaled VT, apnea, circuit disconnect, airway occlusion, frozen pressure sensor, controller failure |
-| Safety supervisor | `tidal-guard`: kernel death notification, 20 ms heartbeat watchdog, independent over-pressure check, backup breaths that continue the breath in progress, respawn, bumpless hand-back |
+| Safety supervisor | `tidal-guard`: kernel death notification, 20 ms heartbeat watchdog, heartbeat-rate check (starved loop), independent over-pressure check, backup breaths that continue the breath in progress, respawn, bumpless hand-back |
 | Fault lab | Kill or freeze the controller, disconnect or kink the circuit, freeze the sensor, make the patient breathe, start a CPU + IPC storm, demote the loop's priority, disarm the guard |
 | Bedside screen | Pressure, flow and volume waveforms at 250 Hz, settings, alarms, loop timing histogram, process ownership, event log; served by `tidal-web` on the target |
-| Evidence | `tests/acceptance.py` drives the real system and checks 10 behaviours against numbers measured on QNX |
+| Evidence | `tests/acceptance.py` drives the real system and checks 12 behaviours against numbers measured on QNX |
 
 ## Architecture
 
@@ -63,10 +63,11 @@ flowchart LR
 
 ### Why this needs a real-time microkernel
 
-1. **Death is a kernel event, not a guess.** When ventd dies for any reason, the kernel closes its connection to the guard's channel and delivers `_PULSE_CODE_DISCONNECT`. No timeout is involved: the blower saw a 1.7 to 2.8 ms gap between the last command from the old controller and the first from the guard.
-2. **Isolation by process, authority by the driver.** The controller cannot take the actuator back by itself: `lungsim` checks the sender's pid on every command and only accepts ownership changes from the guard's pid.
-3. **Priority travels with the message.** The dashboard can hammer the driver and ventd's settings server without delaying the control loop: the driver and the settings thread inherit the priority of whichever client they are serving. The test below runs four busy threads plus a `devctl()` flood and the loop stays at 1 kHz.
-4. **The fallback continues the same breath.** ventd and the guard compute the target from the same shared breath clock and integrated volume, so a takeover in either direction is invisible in the pressure trace.
+1. **Death is a kernel event, not a guess.** When ventd dies for any reason, the kernel closes its connection to the guard's channel and delivers `_PULSE_CODE_DISCONNECT`. No timeout is involved: the blower saw a 1.7 ms gap between the last command from the old controller and the first from the guard (test 2).
+2. **Isolation by process, authority by the driver.** The controller cannot take the actuator by itself. The guard registers with `lungsim` once (`DCMD_TIDAL_REGISTER_GUARD`), and `lungsim` remembers the pid the kernel attached to that message (`ctp->info.pid`). After that, only the guard may change the owner, and only the ventd pid the guard names - which the guard itself took from the kernel's `_msg_info` when ventd said hello - may command the blower. Nothing in shared memory is trusted for authority: test 12 overwrites the pids in `/tidal_state` and then tries to seize the blower, and the driver answers `EPERM`, `EBUSY` and a rejected command.
+3. **Priority travels with the message.** The dashboard can hammer the driver and ventd's settings server without starving the control loop: a server thread runs at the priority of the client it is serving, and waiting messages are queued by priority, so ventd's `devctl()` waits at most for one short request already in progress, never behind the flood. Test 9 runs CPU-bound threads plus a `devctl()` flood at priority 10 and the loop stays at 1 kHz.
+4. **Starvation is a safety event, not just a statistic.** If the loop is demoted to the storm's priority it still runs, at about a quarter of its rate. The guard counts heartbeats in 100 ms windows; below 800 Hz for 300 ms it takes over ("control loop too slow"), ventilates at its own priority, and hands back only after the rate is above 950 Hz again (test 10).
+5. **The fallback continues the same breath.** ventd and the guard compute the target from the same shared breath clock and integrated volume, so a takeover in either direction is invisible in the pressure trace.
 
 ## Results measured on QNX 8.0
 
@@ -74,15 +75,17 @@ From [docs/test-report.md](docs/test-report.md) (QNX OS 8.0, x86_64, QEMU/KVM, 2
 
 | What we did to the running system | What happened (measured) |
 |---|---|
-| `kill -9` the controller in mid-inspiration | Blower without a command for **1.7 ms**; guard drove for 736 ms with mean pressure error 0.27 cmH2O (0.15 under ventd); 0 sampled frames with nobody driving; next breath 545 mL vs 544 mL before |
+| `kill -9` the controller in mid-inspiration | Blower without a command for **1.7 ms**; the guard finished the breath (372 ms) and handed back at the next exhalation; 0 sampled frames with nobody driving; lowest airway pressure 4.9 cmH2O (5.0 before the kill); next breath 542 mL |
 | Freeze the controller (`SIGSTOP`) | Guard ventilating within 0.05 s (20 ms heartbeat timeout plus test polling); frozen process killed after 2 s and replaced 2.4 s after the freeze |
 | Disconnect the circuit | DISCONNECT alarm after 0.6 s; clean recovery, next Ppeak 21.2 cmH2O (set 20) |
-| Kink the tube / freeze the pressure sensor | OCCLUSION alarm (VTe 5 mL); SENSOR alarm after 0.31 s |
+| Kink the tube / freeze the pressure sensor | OCCLUSION alarm (VTe 6 mL); SENSOR alarm after 0.31 s |
 | Patient breathes at 22/min | Rate follows to 22/min, breaths flagged as patient-triggered |
 | Send invalid settings by message | Ti 3 s at 30/min and Pinsp 45 refused; PEEP 8 accepted and measured 8.0 |
-| CPU + IPC storm (ncpu+1 busy threads and a `devctl()` flood at priority 10) | Loop at FIFO 50: **997 Hz** (idle 993 Hz). Loop demoted to priority 10: **225 Hz** |
+| CPU + IPC storm at priority 10, loop at FIFO 50 | Loop at **1000 Hz** (idle 999 Hz), 0 guard takeovers |
+| Same storm, loop demoted to priority 10 | Loop starved to **237 Hz**; the guard saw the heartbeat rate drop and took over 0.3 s later ("control loop too slow"), drove 100% of the next 10 s at VTe 542 mL, and handed back once priority was restored |
 | Disarm the guard, then kill the controller | Pressure falls to 0 (hardware watchdog stops the blower); re-arming the guard restores ventilation |
-| Steady state | Exhaled VT 544 mL vs 543 mL predicted by the lung model, PEEP 5.0, RR 15.0 |
+| Forge the guard and ventd pids in shared memory, then try to take the blower | Driver answers `EPERM` (set owner), `EBUSY` (register as guard) and rejects the blower command; ventd keeps control |
+| Steady state | Exhaled VT 532 mL vs 543 mL predicted by the lung model, PEEP 5.0, RR 15.0 |
 
 Timing note: QEMU runs inside a Windows/WSL2 virtual machine here, so the hypervisor occasionally withholds timer ticks from the guest (counted as "missed cycles"). Compare the conditions with each other rather than reading the absolute microseconds as a hardware result.
 

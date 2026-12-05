@@ -8,7 +8,7 @@
  *   POST /api/settings  ?pinsp=&peep=&rate=&ti=&trig=&rise=&ppeak=&vtlow=&apnea=
  *   POST /api/patient   ?r=&c=&effort=&ebpm=&fault=none|disconnect|occlusion|stuck
  *   POST /api/action    ?do=kill|hang|resume|storm_on|storm_off|rt_on|rt_off|
- *                           guard_on|guard_off|ack|reset_stats
+ *                           guard_on|guard_off|ack|reset_stats|rogue
  *
  * Settings go to ventd by MsgSend() (QNX priority inheritance: ventd's settings
  * thread runs at this low priority while it handles the request, so a busy
@@ -176,13 +176,19 @@ static int status_json(char *b, size_t n)
     tidal_patient_t p = { 0 };
     devctl(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);
     uint64_t now = tidal_now_ns();
+    char why[48];                  /* copy, keep only plain printable characters for JSON */
+    for (size_t k = 0; k < sizeof why; k++) {
+        char c = shm->takeover_why[k];
+        why[k] = (c == 0 || k == sizeof why - 1) ? 0 : (c < 32 || c > 126 || c == '"' || c == '\\') ? ' ' : c;
+        if (!why[k]) break;
+    }
     int o = snprintf(b, n,
         "{\"now_ms\":%llu,\"settings\":{\"pinsp\":%.1f,\"peep\":%.1f,\"rate\":%.1f,\"ti\":%.2f,\"trig\":%.1f,"
         "\"rise\":%.0f,\"ppeak\":%.0f,\"vtlow\":%.0f,\"apnea\":%.0f},"
         "\"patient\":{\"r\":%.1f,\"c\":%.1f,\"effort\":%.1f,\"ebpm\":%.0f,\"fault\":%u},"
         "\"breath\":{\"vt\":%.0f,\"vti\":%.0f,\"ppeak\":%.1f,\"peep\":%.1f,\"rr\":%.1f,\"count\":%u,\"trig\":%u,\"phase\":%u},"
         "\"alarms\":%u,\"latched\":%u,\"owner\":%u,\"driving\":%u,\"guard\":{\"armed\":%u,\"state\":%u,"
-        "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
+        "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"why\":\"%s\",\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
         "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d},"
         "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
         "\"ctl_prio\":%u,\"storm\":%u,\"hist\":[",
@@ -194,7 +200,7 @@ static int status_json(char *b, size_t n)
         atomic_load(&shm->breath_count), atomic_load(&shm->breath_triggered), atomic_load(&shm->breath_phase),
         atomic_load(&shm->alarms), atomic_load(&shm->alarms_latched), atomic_load(&shm->owner), atomic_load(&shm->driving),
         atomic_load(&shm->guard_armed), atomic_load(&shm->guard_state),
-        atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us),
+        atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us), why,
         atomic_load(&shm->last_takeover_ns) ? (long long)((now - atomic_load(&shm->last_takeover_ns)) / 1000000) : -1LL,
         atomic_load(&shm->last_handback_ns) ? (long long)((now - atomic_load(&shm->last_handback_ns)) / 1000000) : -1LL,
         atomic_load(&shm->ventd_pid), atomic_load(&shm->guard_pid), atomic_load(&shm->lungsim_pid),
@@ -274,7 +280,12 @@ static void handle_action(int fd, const char *q)
     else if (!strcmp(a, "rt_off")) atomic_store(&shm->want_prio, PRIO_DEGRADED);
     else if (!strcmp(a, "guard_on")) atomic_store(&shm->guard_armed, 1);
     else if (!strcmp(a, "guard_off")) atomic_store(&shm->guard_armed, 0);
-    else if (!strcmp(a, "ack")) {
+    else if (!strcmp(a, "rogue")) {
+        char b[256];
+        tidal_rogue_probe(shm, hw_fd, b, sizeof b);
+        reply(fd, "200 OK", "application/json", b, strlen(b));
+        return;
+    } else if (!strcmp(a, "ack")) {
         tidal_msg_t m = { .type = MSG_ACK_ALARMS };
         tidal_reply_t r;
         ok = vent_send(&m, &r) == EOK;

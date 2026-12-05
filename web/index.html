@@ -348,7 +348,7 @@ function onStatus(){
   $("almMed").classList.toggle("on",med.length>0&&!hi.length); $("almMedTxt").textContent=med.join(" · ");
   // events from diffs
   if(p){
-    if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower (actuator gap ${(s.guard.gap_us/1000).toFixed(1)} ms)`,"warn");
+    if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower: ${s.guard.why||""} (actuator gap ${(s.guard.gap_us/1000).toFixed(1)} ms)`,"warn");
     if(s.guard.restarts>p.guard.restarts) logEv(`ventd respawned (pid ${s.pids.ventd})`,"");
     if(p.driving===2&&s.driving===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
     const na=a&~p.alarms, ca=p.alarms&~a;

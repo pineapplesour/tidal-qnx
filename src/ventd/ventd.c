@@ -311,11 +311,11 @@ static void *control_thread(void *arg)
 
         /* ---- PI + bounded feed-forward (shared with the guard, breath.h) ---- */
         if (mine) {
-            u = pc_law(target, paw, flow, &integ, dt);
+            u = pc_law(target, paw, flow, &integ, dt, s.peep_cmh2o);
         } else {
             integ = 0;                                     /* standby: start bumpless */
             float z = 0;
-            u = pc_law(target, paw, flow, &z, 0);
+            u = pc_law(target, paw, flow, &z, 0, s.peep_cmh2o);
         }
 
         /* ---- volume, monitoring, alarms ---- */

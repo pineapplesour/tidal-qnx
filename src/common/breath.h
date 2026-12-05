@@ -43,9 +43,10 @@ static inline int breath_in_insp(const tidal_settings_t *s, uint64_t t_ns, uint6
 #define PC_KI 25.0f           /* 1/s */
 #define PC_IMAX 10.0f
 #define PC_FFMAX 6.0f
-static inline float pc_law(float target, float paw, float flow_lpm, float *integ, float dt)
+static inline float pc_law(float target, float paw, float flow_lpm, float *integ, float dt, float floor_cmh2o)
 {
     float err = target - paw;
+    float i_prev = *integ;
     *integ += PC_KI * err * dt;
     if (*integ > PC_IMAX) *integ = PC_IMAX;
     if (*integ < -PC_IMAX) *integ = -PC_IMAX;
@@ -53,6 +54,13 @@ static inline float pc_law(float target, float paw, float flow_lpm, float *integ
     if (ff > PC_FFMAX) ff = PC_FFMAX;
     if (ff < -PC_FFMAX) ff = -PC_FFMAX;
     float u = target + ff + PC_KP * err + *integ;
+    /* The blower is never commanded below PEEP: airway pressure must not be
+     * pulled under PEEP at the start of exhalation. While clamped, stop
+     * integrating downwards (anti-windup). */
+    if (u < floor_cmh2o) {
+        u = floor_cmh2o;
+        if (err < 0) *integ = i_prev;
+    }
     if (u < 0) u = 0;
     if (u > 60) u = 60;
     return u;

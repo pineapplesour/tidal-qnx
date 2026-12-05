@@ -2,11 +2,16 @@
  * tidal-guard - independent safety supervisor.
  *
  * Runs above the controller's priority and owns actuator arbitration.
- *  - ventd sends a heartbeat pulse every 1 ms cycle. If 3 cycles pass with no
- *    heartbeat, or if airway pressure exceeds the safety limit, the guard takes
- *    the actuator (DCMD_TIDAL_SET_OWNER) and keeps the patient ventilated with
- *    a simple backup pressure-control breath that continues the breath in
- *    progress (same shared breath clock).
+ *  - ventd sends a heartbeat pulse every 1 ms cycle. If 20 cycles (20 ms) pass
+ *    with no heartbeat, if the heartbeat rate stays below 800 Hz for 300 ms
+ *    (the loop is alive but starved), or if airway pressure exceeds the safety
+ *    limit, the guard takes the actuator (DCMD_TIDAL_SET_OWNER) and keeps the
+ *    patient ventilated with the same pressure-control law, continuing the
+ *    breath in progress (same shared breath clock).
+ *  - The guard registers itself with the driver (DCMD_TIDAL_REGISTER_GUARD);
+ *    the driver then accepts ownership changes only from this pid, and only
+ *    the ventd pid the guard names (taken from the kernel's _msg_info, not
+ *    from anything ventd claims) may drive the blower.
  *  - When ventd dies, the kernel delivers _PULSE_CODE_DISCONNECT on our
  *    channel; the guard respawns it with posix_spawn() in resume mode.
  *  - If ventd is alive but hung for 2 s, the guard kills and respawns it.
@@ -36,6 +41,9 @@
 #define RESPAWN_DELAY_NS (150ull * 1000000ull)
 #define HANDBACK_HB_NS   (200ull * 1000000ull)
 #define OVERPRESSURE_MARGIN 8.0f
+#define RATE_WINDOW_NS   (100ull * 1000000ull)        /* heartbeat-rate window */
+#define RATE_MIN_PER_WIN 80                           /* < 800 Hz is too slow ... */
+#define RATE_SLOW_WINS   3                            /* ... for 300 ms -> take over */
 
 extern char **environ;
 static tidal_shm_t *shm;
@@ -46,9 +54,10 @@ static slog2_buffer_t slog;
 
 enum { ST_MONITOR = 0, ST_BACKUP = 1, ST_HANDBACK = 2 };
 
-static int set_owner(uint32_t o)
+static int set_owner(uint32_t o, pid_t ventd_pid)
 {
-    int r = devctl(hw_fd, DCMD_TIDAL_SET_OWNER, &o, sizeof o, NULL);
+    tidal_owner_t req = { .owner = o, .ventd_pid = ventd_pid };
+    int r = devctl(hw_fd, DCMD_TIDAL_SET_OWNER, &req, sizeof req, NULL);
     if (r != EOK) LOG(SLOG2_ERROR, "guard: set_owner(%u) failed: %s", o, strerror(r));
     return r;
 }
@@ -72,7 +81,8 @@ static pid_t spawn_ventd(int resume)
 
 static void takeover(uint64_t now, const char *why)
 {
-    set_owner(OWNER_GUARD);
+    set_owner(OWNER_GUARD, 0);
+    snprintf(shm->takeover_why, sizeof shm->takeover_why, "%s", why);
     atomic_fetch_add(&shm->takeovers, 1);
     atomic_store(&shm->last_takeover_ns, now);
     atomic_fetch_or(&shm->alarms, ALM_CONTROLLER);
@@ -100,7 +110,11 @@ int main(int argc, char **argv)
     }
     mlockall(MCL_CURRENT | MCL_FUTURE);
     tidal_set_fifo(PRIO_GUARD);
-    atomic_store(&shm->guard_pid, getpid());
+    int rr = devctl(hw_fd, DCMD_TIDAL_REGISTER_GUARD, NULL, 0, NULL);
+    if (rr != EOK) {
+        fprintf(stderr, "tidal-guard: driver refused registration: %s\n", strerror(rr));
+        return 1;
+    }
 
     name_attach_t *att = name_attach(NULL, TIDAL_GUARD_NAME, 0);
     if (!att) {
@@ -117,13 +131,15 @@ int main(int argc, char **argv)
     timer_settime(tid, 0, &its, NULL);
 
     /* Hold the actuator ourselves until a controller says hello. */
-    set_owner(OWNER_GUARD);
+    set_owner(OWNER_GUARD, 0);
     int state = ST_BACKUP;
     atomic_store(&shm->guard_state, state);
     uint64_t prev_tick = 0;
     uint64_t last_hb = 0, hb_since = 0, dead_since = tidal_now_ns(), backup_since = tidal_now_ns();
     pid_t ventd = -1;
     int ventd_scoid = -1, hello_seen = 0, over_ms = 0;
+    uint64_t win_start = 0;
+    int win_hb = 0, slow_wins = 0, last_rate = 0;
     float integ = 0;
     uint32_t seq = 0;
     if (spawn_first) ventd = spawn_ventd(0);
@@ -138,7 +154,7 @@ int main(int argc, char **argv)
         if (rcvid > 0) {
             if (in.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
             if (in.m.type == MSG_HELLO) {
-                ventd = in.m.pid;
+                ventd = info.pid;              /* identity from the kernel, not from the message */
                 ventd_scoid = info.scoid;
                 hello_seen = 1;
                 hb_since = 0;
@@ -151,6 +167,7 @@ int main(int argc, char **argv)
 
         switch (in.p.code) {
         case PULSE_HEARTBEAT:
+            win_hb++;
             if (!hb_since || now - last_hb > HB_TIMEOUT_NS) hb_since = now;
             last_hb = now;
             continue;
@@ -183,6 +200,16 @@ int main(int argc, char **argv)
         if (dt > 0.005f) dt = 0.005f;
         prev_tick = now;
         int hb_ok = hello_seen && last_hb && (now - last_hb) <= HB_TIMEOUT_NS;
+        /* heartbeat rate over 100 ms windows: a loop that is alive but starved of
+         * CPU still sends heartbeats, just too few of them */
+        if (!win_start) win_start = now;
+        if (now - win_start >= RATE_WINDOW_NS) {
+            last_rate = (int)((uint64_t)win_hb * 1000000000ull / (now - win_start));
+            slow_wins = (hb_ok && win_hb < RATE_MIN_PER_WIN) ? slow_wins + 1 : 0;
+            win_hb = 0;
+            win_start = now;
+        }
+        int too_slow = slow_wins >= RATE_SLOW_WINS;
 
         if (state == ST_MONITOR) {
             devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);   /* read-only sample */
@@ -198,8 +225,12 @@ int main(int argc, char **argv)
                                     .alarms = atomic_load(&shm->alarms) };
                 tidal_push_frame(shm, &f);
             }
-            if (armed && (!hb_ok || over_ms > 50)) {
-                takeover(now, over_ms > 50 ? "overpressure" : "missed heartbeats");
+            if (armed && (!hb_ok || over_ms > 50 || too_slow)) {
+                char why[64];
+                if (over_ms > 50) snprintf(why, sizeof why, "overpressure");
+                else if (!hb_ok) snprintf(why, sizeof why, "missed heartbeats");
+                else snprintf(why, sizeof why, "control loop too slow: %d Hz", last_rate);
+                takeover(now, why);
                 state = ST_BACKUP;
                 backup_since = now;
                 integ = shm->integ;
@@ -229,7 +260,7 @@ int main(int argc, char **argv)
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
         shm->vol_disp += flow / 60.0f * dt * 1000.0f;
         if (shm->vol_disp < 0) shm->vol_disp = 0;
-        float u = pc_law(target, paw, flow, &integ, dt);   /* same law as ventd */
+        float u = pc_law(target, paw, flow, &integ, dt, s.peep_cmh2o);   /* same law as ventd */
         if (paw > s.alarm_ppeak) u = s.peep_cmh2o;          /* never push past the limit */
         if (u < 0) u = 0;
         if (u > 60) u = 60;
@@ -255,11 +286,11 @@ int main(int argc, char **argv)
                 last_hb = 0;
             }
             state = ST_BACKUP;
-        } else if (now - hb_since > HANDBACK_HB_NS && !insp &&
+        } else if (now - hb_since > HANDBACK_HB_NS && slow_wins == 0 && last_rate >= 950 && !insp &&
                    (now - bs) > (uint64_t)(s.ti_s * 1e9f) + 50000000ull &&
                    now - backup_since > HANDBACK_HB_NS) {
             /* steady heartbeats for 200 ms and we are early in exhalation: hand back */
-            if (set_owner(OWNER_VENTD) == EOK) {
+            if (set_owner(OWNER_VENTD, ventd) == EOK) {
                 state = ST_MONITOR;
                 atomic_store(&shm->last_handback_ns, now);
                 atomic_fetch_and(&shm->alarms, ~ALM_CONTROLLER);

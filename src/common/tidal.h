@@ -74,9 +74,17 @@ typedef struct {
 } tidal_patient_t;
 
 #define DCMD_TIDAL_XFER        __DIOTF(_DCMD_MISC, 0x31, tidal_xfer_t)
-#define DCMD_TIDAL_SET_OWNER   __DIOT (_DCMD_MISC, 0x32, uint32_t)
+typedef struct {             /* DCMD_TIDAL_SET_OWNER payload */
+    uint32_t owner;          /* enum tidal_owner */
+    int32_t  ventd_pid;      /* when owner == OWNER_VENTD: the only pid the driver will accept */
+} tidal_owner_t;
+
+#define DCMD_TIDAL_SET_OWNER   __DIOT (_DCMD_MISC, 0x32, tidal_owner_t)
 #define DCMD_TIDAL_SET_PATIENT __DIOT (_DCMD_MISC, 0x33, tidal_patient_t)
 #define DCMD_TIDAL_GET_PATIENT __DIOF (_DCMD_MISC, 0x34, tidal_patient_t)
+/* The guard registers itself once; the driver remembers the caller's pid (from
+ * the kernel, ctp->info.pid) and only that process may move ownership. */
+#define DCMD_TIDAL_REGISTER_GUARD __DION(_DCMD_MISC, 0x35)
 
 /* ---- Ventilator settings (pressure-controlled, assist/control) ---- */
 typedef struct {
@@ -126,7 +134,7 @@ typedef struct {
     _Atomic uint32_t settings_gen;
 
     /* process bookkeeping */
-    _Atomic int32_t ventd_pid;
+    _Atomic int32_t ventd_pid;    /* display only: authority lives inside lungsim */
     _Atomic int32_t guard_pid;
     _Atomic int32_t lungsim_pid;
     _Atomic uint32_t owner;           /* mirrored from hw for display */
@@ -135,6 +143,7 @@ typedef struct {
     _Atomic uint64_t last_takeover_ns;
     _Atomic uint64_t last_handback_ns;
     _Atomic uint32_t last_gap_us;     /* actuator gap seen by plant around last takeover */
+    char takeover_why[48];            /* reason for the last takeover (guard writes, web reads) */
 
     /* breath state shared so a restarted controller resumes the same breath */
     _Atomic uint64_t breath_start_ns;
@@ -203,5 +212,6 @@ uint64_t tidal_now_ns(void);
 void tidal_default_settings(tidal_settings_t *s);
 int  tidal_set_fifo(int prio);
 void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f);
+int tidal_rogue_probe(tidal_shm_t *s, int fd, char *out, size_t n);
 
 #endif

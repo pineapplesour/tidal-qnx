@@ -120,11 +120,13 @@ def run(t):
     ref = t.window(tkill - 8000, tkill - 300)
     err = lambda fr: sum(abs(f[1] - f[4]) for f in fr) / max(len(fr), 1)
     s = t.state()
+    pmin, pmin_ref = min(f[1] for f in w), min((f[1] for f in ref), default=0)
     ok = back is not None and s["guard"]["gap_us"] < 5000 and not nobody and guard_frames and \
-        min(f[1] for f in w) > 3.5 and not (s["alarms"] & 2)
+        pmin >= pmin_ref - 0.5 and not (s["alarms"] & 2)
     check("Kill -9 the controller mid-inspiration",
           ok, f"actuator gap {s['guard']['gap_us']/1000:.1f} ms, guard drove for {len(guard_frames)*4} ms "
               f"(mean |P - target| {err(guard_frames):.2f} cmH2O vs {err(ref):.2f} under ventd), "
+              f"lowest pressure {pmin:.1f} cmH2O (before the kill {pmin_ref:.1f}), "
               f"sampled frames (every 4 ms) with nobody driving: {len(nobody)}, next breath VTe {s['breath']['vt']:.0f} mL, "
               f"alarms {alarms(s)}")
 
@@ -217,18 +219,34 @@ def run(t):
     t.post("/api/action?do=storm_on")
     time.sleep(1)
     storm = loop_window(15)
-    t.post("/api/action?do=rt_off")
-    time.sleep(1)
-    degraded = loop_window(15)
-    t.post("/api/action?do=rt_on")
-    t.post("/api/action?do=storm_off")
     check("Real-time priority shields the 1 kHz loop from a CPU + IPC storm",
-          storm[0] > 0.97 * idle[0] and degraded[0] < 0.9 * storm[0],
-          f"idle {idle[0]:.0f} Hz (p99 jitter <= {idle[1]} us); storm + FIFO 50: {storm[0]:.0f} Hz "
-          f"(p99 <= {storm[1]} us); storm + priority 10: {degraded[0]:.0f} Hz (p99 <= {degraded[1]} us, "
-          f"{degraded[3]} guard takeovers)")
+          storm[0] > 0.97 * idle[0] and storm[3] == 0,
+          f"idle {idle[0]:.0f} Hz (p99 jitter <= {idle[1]} us); storm at priority 10 with the loop at FIFO 50: "
+          f"{storm[0]:.0f} Hz (p99 <= {storm[1]} us), {storm[3]} guard takeovers")
 
     # ---------------------------------------------------------------- 10
+    tk0 = t.state()["guard"]["takeovers"]
+    t_demote = t.now_ms()
+    t.post("/api/action?do=rt_off")
+    taken = t.wait_until(lambda s: s["guard"]["takeovers"] > tk0 and s["driving"] == 2, 3)
+    t_taken = t.now_ms()
+    time.sleep(0.5)
+    degraded = loop_window(10)
+    s = t.state()
+    w = t.window(t_taken + 500, t.now_ms())
+    guard_share = sum(1 for f in w if f[6] == 2) / max(len(w), 1)
+    t.post("/api/action?do=rt_on")
+    back = t.wait_until(lambda s: s["driving"] == 1, 10)
+    t.post("/api/action?do=storm_off")
+    check("A starved controller is detected and covered by the guard",
+          degraded[0] < 0.5 * storm[0] and taken is not None and "too slow" in s["guard"]["why"]
+          and guard_share > 0.95 and abs(s["breath"]["vt"] - vt_model) / vt_model < 0.10 and back is not None,
+          f"loop demoted to the storm's priority runs at {degraded[0]:.0f} Hz; guard took over "
+          f"{(t_taken - t_demote) / 1000:.1f} s later (\"{s['guard']['why']}\"), drove {guard_share * 100:.0f}% of "
+          f"the next 10 s, VTe {s['breath']['vt']:.0f} mL; control handed back after priority restored: "
+          f"{back is not None}")
+
+    # ---------------------------------------------------------------- 11
     baseline(t)
     t.post("/api/action?do=guard_off")
     tkill = t.now_ms()
@@ -242,6 +260,17 @@ def run(t):
           pmin < 1.0 and s is not None,
           f"airway pressure fell to {pmin:.1f} cmH2O (hardware watchdog stopped the blower); "
           f"re-armed guard restored ventilation: {s is not None}")
+
+    # ---------------------------------------------------------------- 12
+    baseline(t)
+    r = t.post("/api/action?do=rogue")
+    time.sleep(1)
+    s = t.state()
+    check("A process that forges the shared memory still cannot take the blower",
+          r.get("blocked") is True and s["driving"] == 1 and s["alarms"] == 0,
+          f"with guard/ventd pids overwritten in /tidal_state: SET_OWNER -> {r.get('set_owner')}, "
+          f"REGISTER_GUARD -> {r.get('register_guard')}, blower command rejected: {r.get('blower_cmd_rejected')}; "
+          f"ventd kept control, alarms {alarms(s)}")
 
     baseline(t)
     return res

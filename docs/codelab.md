@@ -109,7 +109,7 @@ slay -f sh               # stop the hogs (inside the VM only)
 | 3 hogs at 10 RR, loop 50 FIFO | 287 of 5000 | 1.08 ms |
 | 3 hogs at 10 RR, loop 10 RR | **4999 of 5000** | **7.0 ms** |
 
-Above the load, the hogs do not exist as far as the loop is concerned. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment drops the ventilator's control loop from about 1000 Hz to about 225 Hz (see the [test report](test-report.md)).
+Above the load, the hogs do not exist as far as the loop is concerned. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
 
 ## Step 4 - a supervisor that hears about crashes from the kernel (15 min)
 
@@ -119,6 +119,7 @@ The worker ([worker.c](codelab/worker.c)) finds the supervisor by name, introduc
 
 ```c
 int coid = name_open("codelab/guard", 0);
+struct { uint16_t type, subtype; } hello = { _IO_MAX + 1, 0 };   /* our own message type */
 MsgSend(coid, &hello, sizeof hello, &ok, sizeof ok);     /* guard records our connection */
 for (unsigned n = 0;; n++) {
     MsgSendPulse(coid, 40, HEARTBEAT, (int)n);
@@ -132,8 +133,9 @@ The supervisor ([guard.c](codelab/guard.c)) receives three kinds of input on one
 name_attach_t *att = name_attach(NULL, "codelab/guard", 0);
 ...
 int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
-if (rcvid > 0) {                       /* hello: remember which connection is the worker */
-    worker_scoid = info.scoid;
+if (rcvid > 0) {                       /* a message: is it our worker saying hello? */
+    if (msg.hdr.type != HELLO || info.pid != worker) { MsgError(rcvid, EPERM); continue; }
+    worker_scoid = info.scoid;         /* info.pid comes from the kernel, not from the sender */
     MsgReply(rcvid, EOK, &ok, sizeof ok);
 }
 switch (msg.p.code) {                  /* pulses */
@@ -173,8 +175,8 @@ worker 954399: connected
 
 Restarting a crashed controller is not enough if the machine stops in between. Tidal adds three things on top of steps 2-4; each is a few lines you can read:
 
-1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). In the acceptance tests the blower is left without a command for 1.7 to 2.8 ms.
-2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager; every `devctl()` carries the sender's pid in `ctp->info.pid`, and only the supervisor's pid may change the owner ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). A half-dead controller cannot fight the backup.
+1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). In the acceptance test the blower is left without a command for 1.7 ms.
+2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that.
 3. **State lives outside the process.** Breath timing, integrated volume and the controller's last command sit in shared memory, so both the backup and the respawned controller (`ventd -r`) continue the breath already in progress, and control is handed back only at the start of an exhalation after 200 ms of steady heartbeats.
 
 ## Where to go next

@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <devctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -70,4 +71,39 @@ void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f)
     uint64_t h = atomic_load_explicit(&s->ring_head, memory_order_relaxed);
     s->ring[h & (TIDAL_RING - 1)] = *f;
     atomic_store_explicit(&s->ring_head, h + 1, memory_order_release);
+}
+
+/*
+ * Behave like a compromised process that can write the shared memory: forge
+ * the guard/ventd pids there, then try to seize the blower through the driver.
+ * The driver must refuse every attempt. Restores the forged fields afterwards.
+ * Returns 1 if every attempt was blocked; writes a JSON summary to out.
+ */
+int tidal_rogue_probe(tidal_shm_t *s, int fd, char *out, size_t n)
+{
+    pid_t me = getpid();
+    int32_t g = atomic_load(&s->guard_pid), v = atomic_load(&s->ventd_pid);
+    atomic_store(&s->guard_pid, me);                        /* forge shared memory */
+    atomic_store(&s->ventd_pid, me);
+
+    tidal_owner_t req = { .owner = OWNER_VENTD, .ventd_pid = me };
+    int r_owner = devctl(fd, DCMD_TIDAL_SET_OWNER, &req, sizeof req, NULL);
+    int r_reg = devctl(fd, DCMD_TIDAL_REGISTER_GUARD, NULL, 0, NULL);
+
+    tidal_xfer_t x = { .cmd = { .owner = OWNER_NONE } };
+    devctl(fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);       /* read the reject counter */
+    uint32_t rej0 = x.out.rejected;
+    x.cmd.owner = atomic_load(&s->owner);                   /* pretend to be the current owner */
+    x.cmd.blower_cmh2o = 45.0f;
+    devctl(fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);
+    int xfer_blocked = x.out.rejected == rej0 + 1;
+
+    atomic_store(&s->guard_pid, g);                         /* undo the forgery */
+    atomic_store(&s->ventd_pid, v);
+    int blocked = r_owner == EPERM && r_reg == EBUSY && xfer_blocked;
+    snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"set_owner\":\"%s\",\"register_guard\":\"%s\","
+             "\"blower_cmd_rejected\":%s}", blocked ? "true" : "false",
+             r_owner == EPERM ? "EPERM" : r_owner == EOK ? "EOK" : strerror(r_owner),
+             r_reg == EBUSY ? "EBUSY" : r_reg == EOK ? "EOK" : strerror(r_reg), xfer_blocked ? "true" : "false");
+    return blocked;
 }

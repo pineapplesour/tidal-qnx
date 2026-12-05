@@ -139,11 +139,23 @@ static void *plant_thread(void *arg)
     return NULL;
 }
 
+/* Who may drive the blower is decided here, from the driver's own state and
+ * from sender pids the kernel attaches to each message - never from shared
+ * memory, which a misbehaving controller could overwrite. */
+static pid_t auth_guard = -1;    /* registered by the guard itself */
+static pid_t auth_ventd = -1;    /* named by the guard when it hands control over */
+
 static int owner_pid(uint32_t o)
 {
-    if (o == OWNER_VENTD) return atomic_load(&shm->ventd_pid);
-    if (o == OWNER_GUARD) return atomic_load(&shm->guard_pid);
+    if (o == OWNER_VENTD) return auth_ventd;
+    if (o == OWNER_GUARD) return auth_guard;
     return -1;
+}
+
+/* every command must carry at least the payload its dcmd declares */
+static int short_msg(const io_devctl_t *msg, size_t need)
+{
+    return msg->i.nbytes < need;
 }
 
 static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
@@ -158,6 +170,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
 
     switch (msg->i.dcmd) {
     case DCMD_TIDAL_XFER: {
+        if (short_msg(msg, sizeof(tidal_xfer_t))) return EINVAL;
         tidal_xfer_t *x = data;
         uint64_t now = tidal_now_ns();
         pthread_mutex_lock(&mtx);
@@ -184,20 +197,34 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         nbytes = sizeof(*x);
         break;
     }
-    case DCMD_TIDAL_SET_OWNER: {
-        uint32_t want = *(uint32_t *)data;
-        int gpid = atomic_load(&shm->guard_pid);
-        if (want > OWNER_GUARD) return EINVAL;
-        /* Only the safety guard may move actuator ownership. */
-        if (gpid <= 0 || caller != gpid) return EPERM;
+    case DCMD_TIDAL_REGISTER_GUARD:
+        /* first come, first served; a new guard may register only once the
+         * previous one has exited */
+        if (auth_guard > 0 && auth_guard != caller && kill(auth_guard, 0) == 0) return EBUSY;
         pthread_mutex_lock(&mtx);
-        owner = want;
+        auth_guard = caller;
+        pthread_mutex_unlock(&mtx);
+        atomic_store(&shm->guard_pid, caller);
+        printf("lungsim: guard registered, pid %d\n", caller);
+        fflush(stdout);
+        break;
+    case DCMD_TIDAL_SET_OWNER: {
+        if (short_msg(msg, sizeof(tidal_owner_t))) return EINVAL;
+        tidal_owner_t *o = data;
+        if (o->owner > OWNER_GUARD) return EINVAL;
+        /* Only the registered safety guard may move actuator ownership. */
+        if (auth_guard <= 0 || caller != auth_guard) return EPERM;
+        if (o->owner == OWNER_VENTD && o->ventd_pid <= 0) return EINVAL;
+        pthread_mutex_lock(&mtx);
+        owner = o->owner;
+        if (o->owner == OWNER_VENTD) auth_ventd = o->ventd_pid;
         last_cmd_ns = tidal_now_ns();       /* new owner gets a fresh watchdog window */
         pthread_mutex_unlock(&mtx);
-        atomic_store(&shm->owner, want);
+        atomic_store(&shm->owner, o->owner);
         break;
     }
     case DCMD_TIDAL_SET_PATIENT: {
+        if (short_msg(msg, sizeof(tidal_patient_t))) return EINVAL;
         tidal_patient_t *np = data;
         pthread_mutex_lock(&mtx);
         pat = *np;
@@ -207,6 +234,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         break;
     }
     case DCMD_TIDAL_GET_PATIENT:
+        if (short_msg(msg, sizeof(tidal_patient_t))) return EINVAL;
         pthread_mutex_lock(&mtx);
         *(tidal_patient_t *)data = pat;
         pthread_mutex_unlock(&mtx);

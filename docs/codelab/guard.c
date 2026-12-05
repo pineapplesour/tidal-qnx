@@ -2,15 +2,19 @@
  * detects a hung worker from missing heartbeats, and respawns it.
  * Build: qcc -Vgcc_ntox86_64 -o guard guard.c     Run: ./guard ./worker
  * SPDX-License-Identifier: Apache-2.0 */
+#include <errno.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <time.h>
+#include <stdint.h>
 #include <sys/dispatch.h>
+#include <sys/iomsg.h>
 #include <sys/neutrino.h>
 
 #define TICK      (_PULSE_CODE_MINAVAIL + 0)
 #define HEARTBEAT (_PULSE_CODE_MINAVAIL + 1)
+#define HELLO     (_IO_MAX + 1)          /* message types above _IO_MAX are ours */
 extern char **environ;
 
 static long long now_ms(void)
@@ -47,12 +51,16 @@ int main(int argc, char **argv)
     pid_t worker = start(argv[1]);
     int worker_scoid = -1;
     long long last_hb = now_ms();
-    union { struct _pulse p; struct _io_connect c; int hello; } msg;
+    union { struct _pulse p; struct { uint16_t type, subtype; } hdr; } msg;
     struct _msg_info info;
     for (;;) {
         int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
         if (rcvid > 0) {                                  /* a message, not a pulse */
-            if (msg.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+            if (msg.hdr.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+            if (msg.hdr.type != HELLO || info.pid != worker) {  /* the kernel tells us who sent it */
+                MsgError(rcvid, EPERM);
+                continue;
+            }
             worker_scoid = info.scoid;                    /* remember the worker's connection */
             int ok = 1;
             MsgReply(rcvid, EOK, &ok, sizeof ok);

@@ -6,6 +6,7 @@
  *   tidal-stat -r        reset timing statistics
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,7 +62,15 @@ int main(int argc, char **argv)
         return 1;
     }
     int opt, watch = 0, hist = 0;
-    while ((opt = getopt(argc, argv, "wHr")) != -1) {
+    while ((opt = getopt(argc, argv, "wHrA")) != -1) {
+        if (opt == 'A') {                     /* act like a compromised process */
+            int fd = open(TIDAL_HW_PATH, O_RDWR);
+            char b[256];
+            if (fd < 0) { perror(TIDAL_HW_PATH); return 1; }
+            int ok = tidal_rogue_probe(s, fd, b, sizeof b);
+            printf("%s\n", b);
+            return ok ? 0 : 2;
+        }
         if (opt == 'w') watch = 1;
         if (opt == 'H') hist = 1;
         if (opt == 'r') {
