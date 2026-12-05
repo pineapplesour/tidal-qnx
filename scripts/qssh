@@ -1,0 +1,3 @@
+#!/bin/bash
+# ssh into the QNX guest started by run-qemu.sh
+exec ssh -q -p ${SSH_PORT:-2240} -i ${QNX_KEY:-$HOME/.ssh/qnx-tidal-vm_ed25519} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1 "$@"

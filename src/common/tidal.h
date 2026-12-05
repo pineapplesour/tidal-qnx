@@ -1,0 +1,204 @@
+/*
+ * Tidal - a real-time ventilator control stack for QNX OS 8.0
+ * Shared definitions: shared-memory layout, devctl commands, message formats.
+ *
+ * Research / education demo. Not a medical device.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#ifndef TIDAL_H
+#define TIDAL_H
+
+#include <stdint.h>
+#include <stdatomic.h>
+#include <devctl.h>
+#include <sys/iomsg.h>
+
+#define TIDAL_HW_PATH       "/dev/tidal/hw"      /* resource manager published by lungsim */
+#define TIDAL_SHM_NAME      "/tidal_state"       /* shared state + telemetry ring */
+#define TIDAL_VENT_NAME     "tidal/vent"         /* name_attach() of ventd (settings) */
+#define TIDAL_GUARD_NAME    "tidal/guard"        /* name_attach() of the safety guard */
+
+#define TIDAL_PERIOD_NS     1000000LL            /* 1 kHz control loop */
+#define TIDAL_HZ            1000
+
+/* Thread priorities (SCHED_FIFO). Higher = more urgent. */
+#define PRIO_PLANT          60   /* simulated hardware (sensor/actuator emulation) */
+#define PRIO_GUARD          55   /* independent safety supervisor */
+#define PRIO_CONTROL        50   /* ventd 1 kHz control loop */
+#define PRIO_ALARM          30   /* ventd alarm evaluation */
+#define PRIO_SETTINGS       20   /* ventd settings server (inherits client prio) */
+#define PRIO_WEB            12   /* dashboard / telemetry */
+#define PRIO_STORM          10   /* load generator (SCHED_RR) */
+#define PRIO_DEGRADED       10   /* "what if" mode: control loop shares priority with the load */
+
+/* ---- Actuator ownership (arbitrated inside the hw resource manager) ---- */
+enum tidal_owner { OWNER_NONE = 0, OWNER_VENTD = 1, OWNER_GUARD = 2 };
+
+/* ---- Fault injection into the simulated plant ---- */
+enum tidal_fault {
+    FAULT_NONE        = 0,
+    FAULT_DISCONNECT  = 1,  /* patient circuit disconnected: huge leak */
+    FAULT_OCCLUSION   = 2,  /* kinked tube: very high resistance */
+    FAULT_SENSOR_STUCK= 3,  /* pressure sensor freezes at last value */
+};
+
+/* ---- devctl() interface of /dev/tidal/hw ---- */
+typedef struct {
+    uint32_t owner;          /* who is commanding (enum tidal_owner) */
+    uint32_t seq;            /* command sequence number */
+    float    blower_cmh2o;   /* blower pressure command */
+    float    exhale_open;    /* 0..1 exhalation valve opening */
+} tidal_cmd_t;
+
+typedef struct {
+    uint64_t t_ns;           /* plant time of sample (CLOCK_MONOTONIC) */
+    uint32_t seq_applied;    /* last command sequence the plant accepted */
+    uint32_t owner;          /* current owner */
+    float    paw_cmh2o;      /* airway pressure sensor */
+    float    flow_lpm;       /* proximal flow sensor (+ = into patient) */
+    float    blower_actual;  /* actual blower pressure after motor lag */
+    uint32_t rejected;       /* commands rejected (wrong owner) */
+} tidal_sample_t;
+
+typedef struct {             /* bidirectional: command in, sample out */
+    tidal_cmd_t    cmd;
+    tidal_sample_t out;
+} tidal_xfer_t;
+
+typedef struct {
+    float r_cmh2o_lps;       /* airway resistance  cmH2O/(L/s) */
+    float c_ml_cmh2o;        /* compliance mL/cmH2O */
+    float effort_cmh2o;      /* spontaneous effort amplitude (0 = sedated) */
+    float effort_bpm;        /* spontaneous breathing rate */
+    uint32_t fault;          /* enum tidal_fault */
+} tidal_patient_t;
+
+#define DCMD_TIDAL_XFER        __DIOTF(_DCMD_MISC, 0x31, tidal_xfer_t)
+#define DCMD_TIDAL_SET_OWNER   __DIOT (_DCMD_MISC, 0x32, uint32_t)
+#define DCMD_TIDAL_SET_PATIENT __DIOT (_DCMD_MISC, 0x33, tidal_patient_t)
+#define DCMD_TIDAL_GET_PATIENT __DIOF (_DCMD_MISC, 0x34, tidal_patient_t)
+
+/* ---- Ventilator settings (pressure-controlled, assist/control) ---- */
+typedef struct {
+    float pinsp_cmh2o;       /* inspiratory pressure above PEEP */
+    float peep_cmh2o;
+    float rate_bpm;          /* backup / mandatory rate */
+    float ti_s;              /* inspiratory time */
+    float trigger_lpm;       /* flow trigger sensitivity */
+    float rise_ms;           /* pressure rise time */
+    float alarm_ppeak;       /* high-pressure alarm limit */
+    float alarm_vt_low_ml;   /* low tidal volume alarm */
+    float apnea_s;           /* apnea alarm interval */
+} tidal_settings_t;
+
+/* ---- Alarms (bit mask) ---- */
+enum {
+    ALM_HIGH_PRESSURE = 1u << 0,
+    ALM_LOW_VT        = 1u << 1,
+    ALM_APNEA         = 1u << 2,
+    ALM_DISCONNECT    = 1u << 3,
+    ALM_OCCLUSION     = 1u << 4,
+    ALM_SENSOR        = 1u << 5,
+    ALM_CONTROLLER    = 1u << 6,   /* guard took over: controller missed deadline / died */
+};
+
+/* ---- Telemetry ring (written by ventd or guard at 1 kHz, read by web) ---- */
+typedef struct {
+    uint64_t t_ns;
+    float paw, flow, vol_ml, target;
+    uint16_t phase;          /* 0 = exp, 1 = insp */
+    uint16_t owner;
+    uint32_t alarms;
+    uint32_t lat_ns;         /* period jitter of this control cycle */
+} tidal_frame_t;
+
+#define TIDAL_RING 8192      /* ~8 s of 1 kHz frames, power of two */
+#define LAT_BUCKETS 64       /* jitter histogram, 1 bucket = 8 us, last = overflow */
+#define LAT_BUCKET_NS 8000
+
+typedef struct {
+    uint32_t magic;
+#define TIDAL_MAGIC 0x7d1a1001u
+    uint32_t version;
+
+    /* settings (written by ventd settings server, read by everyone) */
+    tidal_settings_t settings;
+    _Atomic uint32_t settings_gen;
+
+    /* process bookkeeping */
+    _Atomic int32_t ventd_pid;
+    _Atomic int32_t guard_pid;
+    _Atomic int32_t lungsim_pid;
+    _Atomic uint32_t owner;           /* mirrored from hw for display */
+    _Atomic uint32_t takeovers;
+    _Atomic uint32_t restarts;
+    _Atomic uint64_t last_takeover_ns;
+    _Atomic uint64_t last_handback_ns;
+    _Atomic uint32_t last_gap_us;     /* actuator gap seen by plant around last takeover */
+
+    /* breath state shared so a restarted controller resumes the same breath */
+    _Atomic uint64_t breath_start_ns;
+    _Atomic uint32_t breath_phase;    /* 0 exp, 1 insp */
+    _Atomic uint32_t breath_count;
+    _Atomic uint32_t breath_triggered;/* last breath was patient-triggered */
+    float last_blower_cmd;            /* for bumpless restart */
+    float integ;                      /* PI integrator state */
+
+    /* per-breath results */
+    float vt_ml, ppeak, peep_meas, rr_meas;
+
+    /* alarm state */
+    _Atomic uint32_t alarms;
+    _Atomic uint32_t alarms_latched;
+
+    /* timing statistics of the 1 kHz loop */
+    _Atomic uint64_t cycles;
+    _Atomic uint64_t deadline_miss;   /* cycles whose period jitter exceeded 500 us */
+    _Atomic uint64_t skipped;         /* timer ticks that never arrived (hypervisor) */
+    _Atomic uint32_t lat_max_ns;
+    _Atomic uint32_t exec_max_ns;
+    _Atomic uint64_t lat_hist[LAT_BUCKETS];
+    _Atomic uint32_t storm_threads;   /* active load-generator threads */
+    _Atomic uint32_t ctl_prio;        /* priority the control loop is actually running at */
+    _Atomic uint32_t want_prio;       /* requested control priority (PRIO_CONTROL or PRIO_DEGRADED) */
+    _Atomic uint32_t guard_armed;     /* 1 = guard supervises; 0 = demo of what happens without it */
+    _Atomic uint32_t guard_state;     /* 0 monitoring, 1 backup ventilation, 2 waiting for handback */
+    _Atomic uint64_t stats_reset_ns;
+    _Atomic uint64_t period_ps;       /* measured timer period, picoseconds */
+
+    /* telemetry */
+    _Atomic uint64_t ring_head;       /* index of next frame to write */
+    tidal_frame_t ring[TIDAL_RING];
+} tidal_shm_t;
+
+/* ---- Messages to ventd ("tidal/vent") and guard ("tidal/guard") ---- */
+#define TIDAL_MSG_TYPE 0x7d00       /* above _IO_MAX so it is not mistaken for an io message */
+enum {
+    MSG_SET_SETTINGS = TIDAL_MSG_TYPE + 1,
+    MSG_GET_SETTINGS,
+    MSG_ACK_ALARMS,
+    MSG_HELLO,                      /* ventd -> guard: I am alive, here is my pid */
+};
+typedef struct {
+    uint16_t type;
+    uint16_t subtype;
+    int32_t  pid;
+    tidal_settings_t settings;
+} tidal_msg_t;
+
+typedef struct {
+    int32_t status;
+    tidal_settings_t settings;
+} tidal_reply_t;
+
+#define PULSE_TICK      (_PULSE_CODE_MINAVAIL + 0)   /* periodic timer */
+#define PULSE_HEARTBEAT (_PULSE_CODE_MINAVAIL + 1)   /* ventd -> guard each cycle */
+
+/* helpers implemented in common.c */
+tidal_shm_t *tidal_shm_map(int create);
+uint64_t tidal_now_ns(void);
+void tidal_default_settings(tidal_settings_t *s);
+int  tidal_set_fifo(int prio);
+void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f);
+
+#endif

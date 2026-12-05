@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidal · real-time ventilator on QNX 8.0</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css">
+<style>
+:root{
+  --g50:#f9fafb;--g100:#f2f4f6;--g200:#e5e8eb;--g300:#d1d6db;--g400:#b0b8c1;--g500:#8b95a1;--g600:#6b7684;--g700:#4e5968;--g800:#333d4b;--g900:#191f28;
+  --b50:#e8f3ff;--b100:#c9e2ff;--b500:#3182f6;--b600:#2272eb;--b700:#1b64da;
+  --red:#f04452;--red50:#ffeeee;--green:#03b26c;--green50:#e5f8ef;--orange:#fe9800;--orange50:#fff3e0;
+  --paw:#3182f6;--flow:#03b26c;--vol:#8b5cf6;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--g100);color:var(--g900);
+  font-family:"Pretendard Variable",Pretendard,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+button{font:inherit}
+.top{position:sticky;top:0;z-index:5;background:rgba(255,255,255,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--g200)}
+.top .in{max-width:1320px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;font-weight:800;font-size:20px;letter-spacing:-.4px}
+.logo svg{width:30px;height:30px}
+.logo small{font-weight:500;color:var(--g500);font-size:13px;letter-spacing:0}
+.spacer{flex:1}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;font-weight:700;font-size:14px;background:var(--green50);color:var(--green);transition:background .2s,color .2s}
+.pill .dot{width:9px;height:9px;border-radius:50%;background:currentColor;box-shadow:0 0 0 0 currentColor;animation:pulse 1.6s infinite}
+.pill.guard{background:var(--orange50);color:#d97a00}
+.pill.off{background:var(--red50);color:var(--red)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(0,0,0,.18)}70%{box-shadow:0 0 0 8px rgba(0,0,0,0)}100%{box-shadow:0 0 0 0 rgba(0,0,0,0)}}
+.chip{font-size:13px;color:var(--g600);background:var(--g100);padding:6px 10px;border-radius:999px;font-weight:600}
+.wrap{max-width:1320px;margin:0 auto;padding:18px 20px 40px;display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px}
+.card{background:#fff;border-radius:20px;padding:20px}
+.card h2{margin:0 0 4px;font-size:17px;letter-spacing:-.3px}
+.card .sub{margin:0 0 14px;color:var(--g600);font-size:13px;line-height:1.45}
+.alarm{display:none;align-items:center;gap:12px;border-radius:16px;padding:14px 16px;margin-bottom:12px;font-weight:700;font-size:15px}
+.alarm.on{display:flex}
+.alarm.hi{background:var(--red);color:#fff;animation:blink 1s steps(2) infinite}
+.alarm.med{background:var(--orange50);color:#b26200}
+.alarm .x{margin-left:auto}
+@keyframes blink{50%{background:#d92c3b}}
+.wave{position:relative;height:150px;margin-bottom:6px}
+.wave canvas{width:100%;height:100%;display:block}
+.wave .lab{position:absolute;left:10px;top:6px;font-size:12px;font-weight:700;color:var(--g600);background:rgba(255,255,255,.85);padding:2px 6px;border-radius:6px}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--g600);margin:6px 2px 0;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:8px;border-radius:3px;margin-right:6px;vertical-align:middle}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:14px}
+.kpi{background:var(--g50);border-radius:14px;padding:12px 14px}
+.kpi .k{font-size:12px;color:var(--g600);font-weight:600}
+.kpi .v{font-size:28px;font-weight:800;letter-spacing:-.8px;margin-top:2px;font-variant-numeric:tabular-nums}
+.kpi .u{font-size:12px;color:var(--g500);font-weight:600;margin-left:3px}
+.kpi .t{font-size:12px;color:var(--g500);margin-top:2px}
+.side,.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.row{display:flex;align-items:center;gap:10px;padding:8px 0}
+.row .name{flex:1;font-size:15px;font-weight:600}
+.row .name small{display:block;font-size:12px;color:var(--g500);font-weight:500;margin-top:1px}
+.step{display:flex;align-items:center;background:var(--g100);border-radius:12px}
+.step button{width:36px;height:36px;border:0;background:transparent;font-size:20px;color:var(--g700);cursor:pointer;border-radius:12px}
+.step button:active{transform:scale(.94);background:var(--g200)}
+.step .val{min-width:58px;text-align:center;font-weight:800;font-size:16px;font-variant-numeric:tabular-nums}
+.btn{height:48px;border:0;border-radius:14px;background:var(--b500);color:#fff;font-weight:700;font-size:16px;cursor:pointer;width:100%;transition:transform .08s,background .15s}
+.btn:active{transform:scale(.98)}
+.btn:disabled{background:var(--g300)}
+.btn.sec{background:var(--b50);color:var(--b600)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.act{border:0;border-radius:14px;background:var(--g50);padding:12px;text-align:left;cursor:pointer;transition:transform .08s,background .15s;color:var(--g900)}
+.act:active{transform:scale(.97)}
+.act b{display:block;font-size:14px}
+.act span{display:block;font-size:12px;color:var(--g600);margin-top:3px;line-height:1.35}
+.act.danger{background:var(--red50)}.act.danger b{color:var(--red)}
+.act.on{background:var(--b50);outline:2px solid var(--b500)}
+.toggle{position:relative;width:52px;height:30px;border-radius:999px;background:var(--g300);border:0;cursor:pointer;transition:background .2s;flex:none}
+.toggle::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left .2s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.toggle.on{background:var(--b500)}.toggle.on::after{left:25px}
+.toggle.warn.on{background:var(--orange)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0 10px}
+.stat{background:var(--g50);border-radius:12px;padding:10px}
+.stat .k{font-size:11px;color:var(--g600);font-weight:600}
+.stat .v{font-size:19px;font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:-.4px}
+.stat .v small{font-size:11px;color:var(--g500);font-weight:600;margin-left:2px}
+#hist{width:100%;height:90px;display:block}
+.arch{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;align-items:stretch}
+.proc{border-radius:14px;padding:10px;background:var(--g50);position:relative;transition:background .2s,outline-color .2s;outline:2px solid transparent}
+.proc b{font-size:13px;display:block}
+.proc span{font-size:11px;color:var(--g600);display:block;margin-top:2px;line-height:1.35}
+.proc .pid{font-size:11px;color:var(--g500);font-variant-numeric:tabular-nums}
+.proc.own{outline-color:var(--green);background:var(--green50)}
+.proc.ownG{outline-color:var(--orange);background:var(--orange50)}
+.proc.dead{background:var(--red50);outline-color:var(--red)}
+.log{max-height:220px;overflow:auto;font-size:13px}
+.log div{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--g100)}
+.log time{color:var(--g500);font-variant-numeric:tabular-nums;flex:none;width:64px}
+.log .e-warn{color:#b26200;font-weight:600}.log .e-bad{color:var(--red);font-weight:600}.log .e-ok{color:var(--green);font-weight:600}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:var(--g900);color:#fff;padding:12px 18px;border-radius:14px;font-size:14px;font-weight:600;opacity:0;transition:all .25s;pointer-events:none;z-index:20;max-width:90vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.note{font-size:12px;color:var(--g500);line-height:1.5;margin-top:10px}
+.full{grid-column:1/-1}
+.conn{font-size:12px;color:var(--g500)}
+@media (max-width:1020px){.wrap{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(3,1fr)}}
+@media (max-width:560px){.wrap{padding:12px}.card{padding:16px;border-radius:16px}.kpis{grid-template-columns:repeat(2,1fr)}.kpi .v{font-size:24px}.wave{height:120px}.top .in{padding:10px 12px}.logo small{display:none}}
+</style>
+</head>
+<body>
+<div class="top"><div class="in">
+  <div class="logo">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#3182f6"/><path d="M5 19c3 0 3-7 6-7s3 10 6 10 3-13 6-13 3 10 4 10" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    Tidal <small>real-time ventilator control on QNX OS 8.0</small>
+  </div>
+  <span class="chip" id="mode">PC-A/C</span>
+  <div class="spacer"></div>
+  <span class="conn" id="conn">connecting…</span>
+  <span class="pill" id="pill"><span class="dot"></span><span id="pilltxt">Ventilating · ventd</span></span>
+</div></div>
+
+<div class="wrap">
+ <div class="col">
+  <main class="card" style="padding-bottom:16px">
+    <div class="alarm hi" id="almHi"><span>⚠</span><span id="almHiTxt"></span><span class="x"></span></div>
+    <div class="alarm med" id="almMed"><span>!</span><span id="almMedTxt"></span><span class="x"><button class="btn sec" style="height:34px;width:auto;padding:0 12px;font-size:13px" onclick="act('ack')">Acknowledge</button></span></div>
+    <div class="wave"><canvas id="cP"></canvas><span class="lab">Pressure · cmH₂O</span></div>
+    <div class="wave"><canvas id="cF"></canvas><span class="lab">Flow · L/min</span></div>
+    <div class="wave"><canvas id="cV"></canvas><span class="lab">Volume · mL</span></div>
+    <div class="legend">
+      <span><i style="background:var(--paw)"></i>measured</span>
+      <span><i style="background:var(--g400)"></i>pressure target</span>
+      <span><i style="background:rgba(254,152,0,.22)"></i>backup ventilation by tidal-guard</span>
+      <span><i style="background:rgba(240,68,82,.14)"></i>no one driving the blower</span>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="k">Peak pressure</div><div class="v"><span id="kPpeak">–</span><span class="u">cmH₂O</span></div><div class="t" id="kPpeakT">limit –</div></div>
+      <div class="kpi"><div class="k">PEEP</div><div class="v"><span id="kPeep">–</span><span class="u">cmH₂O</span></div><div class="t" id="kPeepT">set –</div></div>
+      <div class="kpi"><div class="k">Tidal volume</div><div class="v"><span id="kVt">–</span><span class="u">mL</span></div><div class="t" id="kVtT">low alarm –</div></div>
+      <div class="kpi"><div class="k">Resp. rate</div><div class="v"><span id="kRr">–</span><span class="u">/min</span></div><div class="t" id="kRrT">set –</div></div>
+      <div class="kpi"><div class="k">Control loop</div><div class="v"><span id="kHz">–</span><span class="u">Hz</span></div><div class="t" id="kHzT">jitter –</div></div>
+    </div>
+  </main>
+  <section class="card">
+    <h2>Real-time lab</h2>
+    <p class="sub">Load the CPU and the driver, then take away the control loop's real-time priority. Numbers are measured inside the QNX target every cycle.</p>
+    <div class="row"><div class="name">CPU + IPC storm<small id="stormTxt">4 busy threads + a devctl() flood on /dev/tidal/hw</small></div><button class="toggle warn" id="tStorm" onclick="tog('storm')"></button></div>
+    <div class="row"><div class="name">Control loop real-time priority<small id="prioTxt">SCHED_FIFO 50, above every load</small></div><button class="toggle on" id="tRt" onclick="tog('rt')"></button></div>
+    <div class="row"><div class="name">tidal-guard armed<small>independent supervisor at priority 55</small></div><button class="toggle on" id="tGuard" onclick="tog('guard')"></button></div>
+    <div class="stats">
+      <div class="stat"><div class="k">jitter p50</div><div class="v" id="sP50">–</div></div>
+      <div class="stat"><div class="k">jitter p99</div><div class="v" id="sP99">–</div></div>
+      <div class="stat"><div class="k">missed cycles</div><div class="v" id="sMiss">–</div></div>
+      <div class="stat"><div class="k">takeovers</div><div class="v" id="sTk">–</div></div>
+      <div class="stat"><div class="k">actuator gap</div><div class="v" id="sGap">–</div></div>
+      <div class="stat"><div class="k">worst cycle exec</div><div class="v" id="sExec">–</div></div>
+    </div>
+    <canvas id="hist"></canvas>
+    <div class="grid2" style="margin-top:10px"><button class="btn sec" onclick="act('reset_stats')">Reset timing stats</button><button class="btn sec" onclick="clearLog()">Clear event log</button></div>
+    <p class="note" id="envNote">Jitter = |interval − timer period| of the 1 kHz loop. Inside QEMU the hypervisor sometimes withholds timer ticks; those are counted as missed cycles. Compare the conditions, not the absolute values.</p>
+  </section>
+ </div>
+  <aside class="side">
+    <section class="card">
+      <h2>Settings</h2>
+      <p class="sub">Sent to <b>ventd</b> by QNX message passing. ventd validates every value; unsafe combinations are refused.</p>
+      <div id="setRows"></div>
+      <div class="grid2" style="margin-top:10px">
+        <button class="btn sec" onclick="revert()">Revert</button>
+        <button class="btn" id="applyBtn" onclick="apply()" disabled>Apply</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Fault lab</h2>
+      <p class="sub">Break things on purpose and watch the waveform.</p>
+      <div class="grid2">
+        <button class="act danger" onclick="act('kill')"><b>Kill controller</b><span>SIGKILL ventd mid-breath</span></button>
+        <button class="act danger" onclick="act('hang')"><b>Freeze controller</b><span>SIGSTOP: alive but silent</span></button>
+        <button class="act" id="fDisc" onclick="fault('disconnect')"><b>Disconnect circuit</b><span>tube falls off the patient</span></button>
+        <button class="act" id="fOccl" onclick="fault('occlusion')"><b>Kink the tube</b><span>airway occlusion</span></button>
+        <button class="act" id="fStuck" onclick="fault('stuck')"><b>Freeze sensor</b><span>pressure sensor stuck</span></button>
+        <button class="act" id="fEffort" onclick="effort()"><b>Patient breathes</b><span>spontaneous effort triggers breaths</span></button>
+      </div>
+      <button class="btn sec" style="margin-top:8px" onclick="fault('none')">Clear circuit faults</button>
+    </section>
+  <section class="card">
+    <h2>Who is driving the blower?</h2>
+    <p class="sub">Four QNX processes. Only tidal-guard may move actuator ownership; the driver enforces it.</p>
+    <div class="arch">
+      <div class="proc" id="pLung"><b>lungsim</b><span>resource manager /dev/tidal/hw · blower + lung model · prio 60</span><div class="pid" id="pidLung"></div></div>
+      <div class="proc" id="pGuard"><b>tidal-guard</b><span>watchdog, backup breaths, respawn · prio 55</span><div class="pid" id="pidGuard"></div></div>
+      <div class="proc" id="pVent"><b>ventd</b><span>1 kHz pressure control · prio 50</span><div class="pid" id="pidVent"></div></div>
+      <div class="proc" id="pWeb"><b>tidal-web</b><span>this page, served from QNX · prio 12</span><div class="pid">port 8080</div></div>
+    </div>
+    <h2 style="margin-top:16px">Event log</h2>
+    <div class="log" id="log"></div>
+  </section>
+  </aside>
+
+
+
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const WIN=10000;               // ms shown
+const buf=[];                  // [t,p,f,v,target,phase,owner,jit]
+let st=null, lastSt=null, tOff=null, lastRecv=0;
+let pending=null;
+const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure: backup ventilation"};
+const HIGH=1|4|8|16|64;
+
+/* ---------- settings rows ---------- */
+const SET=[
+ ["pinsp","Inspiratory pressure","above PEEP, cmH₂O",1,0,40,v=>v.toFixed(0)],
+ ["peep","PEEP","cmH₂O",1,0,20,v=>v.toFixed(0)],
+ ["rate","Rate","breaths/min",1,4,40,v=>v.toFixed(0)],
+ ["ti","Inspiratory time","seconds",0.1,0.3,3,v=>v.toFixed(1)],
+ ["trig","Flow trigger","L/min",0.5,0.5,15,v=>v.toFixed(1)],
+ ["ppeak","High-pressure limit","cmH₂O",1,10,60,v=>v.toFixed(0)],
+];
+$("setRows").innerHTML=SET.map(([k,n,u])=>`<div class="row"><div class="name">${n}<small>${u}</small></div><div class="step"><button onclick="bump('${k}',-1)">−</button><span class="val" id="v_${k}">–</span><button onclick="bump('${k}',1)">+</button></div></div>`).join("");
+function bump(k,d){
+  if(!st) return;
+  if(!pending) pending=Object.assign({},st.settings);
+  const r=SET.find(x=>x[0]===k);
+  pending[k]=Math.round((pending[k]+d*r[3])*100)/100;   // no clamping here: ventd decides
+  drawSettings();
+}
+function drawSettings(){
+  const s=pending||(st&&st.settings); if(!s) return;
+  for(const [k,,,,,,f] of SET){ const e=$("v_"+k); e.textContent=f(s[k]); e.style.color=(pending&&st&&pending[k]!==st.settings[k])?"var(--b500)":""; }
+  $("applyBtn").disabled=!pending;
+}
+function revert(){pending=null;drawSettings();}
+async function apply(){
+  const q=Object.entries(pending).filter(([k])=>SET.some(x=>x[0]===k)).map(([k,v])=>k+"="+v).join("&");
+  const r=await post("/api/settings?"+q);
+  if(r.ok){toast("Applied. ventd accepted the new settings.");pending=null;logEv("Settings applied","ok");}
+  else{toast("Refused: "+(r.error||"invalid"));logEv("Settings refused by ventd ("+(r.error||"")+")","bad");}
+  drawSettings();
+}
+
+/* ---------- actions ---------- */
+async function post(u){try{const r=await fetch(u,{method:"POST"});return await r.json();}catch(e){return {ok:false,error:String(e)}}}
+async function act(a){
+  const r=await post("/api/action?do="+a);
+  const msg={kill:"Sent SIGKILL to ventd",hang:"Sent SIGSTOP to ventd",resume:"Sent SIGCONT to ventd",reset_stats:"Timing statistics reset",ack:"Alarms acknowledged",storm_on:"Storm started",storm_off:"Storm stopped",rt_on:"Control loop back to SCHED_FIFO 50",rt_off:"Control loop demoted to priority 10 (shares the CPU with the storm)",guard_on:"tidal-guard armed",guard_off:"tidal-guard disarmed"}[a]||a;
+  if(r.ok){toast(msg); if(a!=="reset_stats"&&a!=="ack") logEv(msg, a==="kill"||a==="hang"||a==="guard_off"||a==="rt_off"?"bad":"");}
+  else toast("Failed: "+a);
+}
+async function fault(f){const r=await post("/api/patient?fault="+f); if(r.ok){toast(f==="none"?"Circuit faults cleared":"Injected: "+f); logEv(f==="none"?"Circuit faults cleared":"Fault injected: "+f, f==="none"?"ok":"warn");}}
+async function effort(){
+  const on=!(st&&st.patient.effort>0);
+  const r=await post("/api/patient?effort="+(on?6:0)+"&ebpm=22");
+  if(r.ok){toast(on?"Patient now breathes at 22/min":"Patient sedated");logEv(on?"Patient spontaneous effort on":"Patient effort off","");}
+}
+function tog(w){
+  if(!st) return;
+  if(w==="storm") act(st.timing.storm>0?"storm_off":"storm_on");
+  if(w==="rt") act(st.timing.ctl_prio===50?"rt_off":"rt_on");
+  if(w==="guard") act(st.guard.armed?"guard_off":"guard_on");
+}
+let toastT; function toast(m){const t=$("toast");t.textContent=m;t.classList.add("show");clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove("show"),2600);}
+
+/* ---------- event log ---------- */
+const evs=[];
+function logEv(m,c){const d=new Date();evs.unshift([d.toLocaleTimeString([], {hour12:false}),m,c||""]);if(evs.length>80)evs.pop();
+  $("log").innerHTML=evs.map(e=>`<div><time>${e[0]}</time><span class="e-${e[2]}">${e[1]}</span></div>`).join("");}
+function clearLog(){evs.length=0;$("log").innerHTML="";}
+
+/* ---------- stream ---------- */
+function connect(){
+  const es=new EventSource("/stream");
+  es.onopen=()=>{$("conn").textContent="live from QNX target";};
+  es.onerror=()=>{$("conn").textContent="reconnecting…";};
+  es.onmessage=e=>{
+    const m=JSON.parse(e.data); lastRecv=performance.now();
+    for(const w of m.w){ buf.push(w); }
+    if(m.w.length){ const tl=m.w[m.w.length-1][0]; tOff=tl-performance.now(); }
+    while(buf.length && buf[buf.length-1][0]-buf[0][0]>WIN+1500) buf.shift();
+    if(m.s){ lastSt=st; st=m.s; onStatus(); }
+  };
+}
+let hzCyc=null,hzT=0,hz=0;
+function onStatus(){
+  const s=st, p=lastSt;
+  // pill
+  const pill=$("pill");
+  if(s.owner===2){pill.className="pill guard";$("pilltxt").textContent="Backup ventilation · tidal-guard";}
+  else if(s.owner===1){pill.className="pill";$("pilltxt").textContent="Ventilating · ventd";}
+  else{pill.className="pill off";$("pilltxt").textContent="No controller";}
+  // kpis
+  $("kPpeak").textContent=s.breath.ppeak.toFixed(1); $("kPpeakT").textContent="limit "+s.settings.ppeak.toFixed(0);
+  $("kPeep").textContent=s.breath.peep.toFixed(1); $("kPeepT").textContent="set "+s.settings.peep.toFixed(0);
+  $("kVt").textContent=s.breath.vt.toFixed(0); $("kVtT").textContent="low alarm "+s.settings.vtlow.toFixed(0);
+  $("kRr").textContent=s.breath.rr.toFixed(0); $("kRrT").textContent="set "+s.settings.rate.toFixed(0)+(s.breath.trig?" · last triggered":"");
+  const now=s.now_ms;
+  if(hzCyc!==null && now-hzT>=900){ hz=(s.timing.cycles-hzCyc)/((now-hzT)/1000); hzCyc=s.timing.cycles; hzT=now; }
+  if(hzCyc===null||s.timing.cycles<hzCyc){hzCyc=s.timing.cycles;hzT=now;}
+  $("kHz").textContent=hz?hz.toFixed(0):"–";
+  // timing
+  const h=s.timing.hist, tot=h.reduce((a,b)=>a+b,0);
+  const pct=q=>{let a=0;for(let i=0;i<h.length;i++){a+=h[i];if(a>=tot*q)return i===h.length-1?">504":((i+1)*8)+"";}return "–";};
+  $("kHzT").textContent="jitter p99 ≤ "+(tot?pct(.99):"–")+" µs";
+  $("sP50").innerHTML=(tot?"≤"+pct(.5):"–")+"<small>µs</small>";
+  $("sP99").innerHTML=(tot?"≤"+pct(.99):"–")+"<small>µs</small>";
+  $("sMiss").innerHTML=(s.timing.skipped+s.timing.miss)+"<small>/ "+fmtK(s.timing.cycles)+"</small>";
+  $("sTk").textContent=s.guard.takeovers;
+  $("sGap").innerHTML=(s.guard.gap_us/1000).toFixed(1)+"<small>ms</small>";
+  $("sExec").innerHTML=s.timing.exec_max_us.toFixed(0)+"<small>µs</small>";
+  drawHist(h);
+  $("tStorm").classList.toggle("on",s.timing.storm>0);
+  $("tRt").classList.toggle("on",s.timing.ctl_prio===50);
+  $("prioTxt").textContent=s.timing.ctl_prio===50?"SCHED_FIFO 50, above every load":"demoted: SCHED_RR 10, same as the storm";
+  $("tGuard").classList.toggle("on",!!s.guard.armed);
+  // faults
+  $("fDisc").classList.toggle("on",s.patient.fault===1);
+  $("fOccl").classList.toggle("on",s.patient.fault===2);
+  $("fStuck").classList.toggle("on",s.patient.fault===3);
+  $("fEffort").classList.toggle("on",s.patient.effort>0);
+  // processes
+  $("pidLung").textContent="pid "+s.pids.lungsim; $("pidGuard").textContent="pid "+s.pids.guard; $("pidVent").textContent="pid "+s.pids.ventd;
+  $("pVent").className="proc"+(s.owner===1?" own":"")+(s.owner!==1&&s.guard.state>0?" dead":"");
+  $("pGuard").className="proc"+(s.owner===2?" ownG":"");
+  // alarms
+  const a=s.alarms, hi=Object.keys(ALM).filter(b=>a&b&HIGH).map(b=>ALM[b]), med=Object.keys(ALM).filter(b=>a&b&~HIGH).map(b=>ALM[b]);
+  $("almHi").classList.toggle("on",hi.length>0); $("almHiTxt").textContent=hi.join(" · ");
+  $("almMed").classList.toggle("on",med.length>0&&!hi.length); $("almMedTxt").textContent=med.join(" · ");
+  // events from diffs
+  if(p){
+    if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower (actuator gap ${(s.guard.gap_us/1000).toFixed(1)} ms)`,"warn");
+    if(s.guard.restarts>p.guard.restarts) logEv(`ventd respawned (pid ${s.pids.ventd})`,"");
+    if(p.owner===2&&s.owner===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
+    const na=a&~p.alarms, ca=p.alarms&~a;
+    for(const b of Object.keys(ALM)) { if(na&b) logEv("Alarm: "+ALM[b],"bad"); if(ca&b) logEv("Cleared: "+ALM[b],"ok"); }
+  }
+  if(!pending) drawSettings();
+}
+function fmtK(n){return n>1e6?(n/1e6).toFixed(1)+"M":n>1e3?(n/1e3).toFixed(0)+"k":n;}
+
+/* ---------- drawing ---------- */
+function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);}return d;}
+function drawWave(id,idx,col,lo,hi,withTarget){
+  const c=$(id),d=fit(c),g=c.getContext("2d"),W=c.width,H=c.height;
+  g.clearRect(0,0,W,H);
+  if(!buf.length) return;
+  const tEnd=performance.now()+tOff-60, t0=tEnd-WIN;
+  let mn=lo,mx=hi;
+  for(const w of buf){ if(w[0]<t0) continue; if(w[idx]<mn)mn=w[idx]; if(w[idx]>mx)mx=w[idx]; }
+  const pad=(mx-mn)*0.08; mn-=pad; mx+=pad;
+  const X=t=>(t-t0)/WIN*W, Y=v=>H-(v-mn)/(mx-mn)*H;
+  // ownership bands
+  let bs=null,bo=null;
+  for(const w of buf){ if(w[0]<t0) continue; const o=w[6];
+    if(o!==bo){ if(bo!==null&&bo!==1){g.fillStyle=bo===2?"rgba(254,152,0,.20)":"rgba(240,68,82,.12)";g.fillRect(X(bs),0,X(w[0])-X(bs),H);} bs=w[0]; bo=o; } }
+  if(bo!==null&&bo!==1){g.fillStyle=bo===2?"rgba(254,152,0,.20)":"rgba(240,68,82,.12)";g.fillRect(X(bs),0,W-X(bs),H);}
+  // grid
+  g.strokeStyle="#eef0f3";g.lineWidth=1*d;g.beginPath();
+  const step=niceStep((mx-mn)/4);
+  g.fillStyle="#8b95a1";g.font=`${11*d}px Pretendard Variable, system-ui`;g.textAlign="right";
+  for(let v=Math.ceil(mn/step)*step;v<=mx;v+=step){const y=Y(v);g.moveTo(0,y);g.lineTo(W,y);g.fillText(Math.round(v*10)/10,W-4*d,y-3*d);}
+  g.stroke();
+  if(idx===2){g.strokeStyle="#d1d6db";g.beginPath();g.moveTo(0,Y(0));g.lineTo(W,Y(0));g.stroke();}
+  // target
+  if(withTarget){g.strokeStyle="#b0b8c1";g.lineWidth=1.5*d;g.setLineDash([5*d,4*d]);g.beginPath();let f=1;
+    for(const w of buf){if(w[0]<t0)continue;const x=X(w[0]),y=Y(w[4]);f?g.moveTo(x,y):g.lineTo(x,y);f=0;}g.stroke();g.setLineDash([]);}
+  // signal
+  g.strokeStyle=col;g.lineWidth=2.2*d;g.lineJoin="round";g.beginPath();let f=1,lt=0;
+  for(const w of buf){if(w[0]<t0)continue;const x=X(w[0]),y=Y(w[idx]);if(f||w[0]-lt>60){g.moveTo(x,y);}else g.lineTo(x,y);f=0;lt=w[0];}
+  g.stroke();
+  // sweep head
+  if(performance.now()-lastRecv>1500){g.fillStyle="rgba(255,255,255,.7)";g.fillRect(0,0,W,H);g.fillStyle="#f04452";g.font=`700 ${14*d}px system-ui`;g.textAlign="center";g.fillText("stream paused",W/2,H/2);}
+}
+function niceStep(r){const p=Math.pow(10,Math.floor(Math.log10(r||1)));const n=r/p;return (n<1.5?1:n<3.5?2:n<7.5?5:10)*p;}
+function drawHist(h){
+  const c=$("hist"),d=fit(c),g=c.getContext("2d"),W=c.width,H=c.height;g.clearRect(0,0,W,H);
+  const n=h.length, logm=Math.log10(Math.max(...h,1)+1), bw=W/n;
+  for(let i=0;i<n;i++){ const v=h[i]; if(!v) continue; const bh=Math.log10(v+1)/logm*(H-16*d);
+    g.fillStyle=i===n-1?"#f04452":i*8>=100?"#fe9800":"#3182f6"; g.fillRect(i*bw+1,H-14*d-bh,bw-2,bh); }
+  g.fillStyle="#8b95a1";g.font=`${10*d}px system-ui`;g.textAlign="left";g.fillText("0 µs",0,H-2*d);g.textAlign="center";g.fillText("256",W/2,H-2*d);g.textAlign="right";g.fillText("≥504 µs (log count)",W,H-2*d);
+}
+function frame(){
+  drawWave("cP",1,getComputedStyle(document.documentElement).getPropertyValue("--paw"),0,25,true);
+  drawWave("cF",2,"#03b26c",-60,60,false);
+  drawWave("cV",3,"#8b5cf6",0,600,false);
+  requestAnimationFrame(frame);
+}
+connect(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
