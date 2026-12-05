@@ -284,4 +284,6 @@ int  tidal_set_fifo(int prio);
 void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f);
 int tidal_rogue_probe(const tidal_shm_t *s, int fd, int hb_ms, char *out, size_t n);
 
+uint32_t tidal_policy_type(const char *name);   /* 0 = no security policy */
+
 #endif

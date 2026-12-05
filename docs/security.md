@@ -9,9 +9,9 @@ that forges shared state - can it take the blower away from the process that sho
 |---|---|---|
 | Only the registered guard may change the actuator owner | the driver, from the sender pid the kernel attaches to each message (`ctp->info.pid`) | `src/lungsim/lungsim.c`, `DCMD_TIDAL_SET_OWNER` |
 | Only the controller pid the guard named may command the blower | the driver, same mechanism | `DCMD_TIDAL_XFER` |
-| Registering as the guard needs the driver open for writing **and** effective uid 0, and only one guard at a time | the driver, using the kernel's credentials of the caller (`iofunc_client_info_ext`) | `DCMD_TIDAL_REGISTER_GUARD` |
+| Registering as the guard needs the driver open for writing **and** effective uid 0 **and**, under the security policy, the type `tidal_guard_t`; only one guard at a time | the driver, using the kernel's credentials of the caller (`iofunc_client_info_ext`) and the type id the kernel attaches to the message (`ctp->info.type_id`) | `DCMD_TIDAL_REGISTER_GUARD` |
 | A dead guard frees the registration, and the blower goes back to the controller | the driver's `close_ocb` handler: the kernel closes a dead process's files | `io_close_ocb` |
-| Only a root process may say hello to the guard as the controller, and not while the current controller is alive | the guard, from the kernel's credentials of the connection (`ConnectClientInfoExt`) and `kill(ventd, 0)` | `src/guard/tidal-guard.c`, `MSG_HELLO` |
+| Only a root process (under the policy: in the type `tidal_ventd_t`) may say hello to the guard as the controller, and not while the current controller is alive | the guard, from the kernel's credentials of the connection (`ConnectClientInfoExt`), the message's `type_id`, and `kill(ventd, 0)` | `src/guard/tidal-guard.c`, `MSG_HELLO` |
 | Only heartbeats on the controller's own connection count | the guard compares the pulse's `scoid` with the one recorded at hello | `PULSE_HEARTBEAT` |
 | Every command that changes the plant needs a write-mode open | the driver (`ocb->ioflag & _IO_FLAG_WR`) | `io_devctl` |
 | The web server cannot write shared state, signal the controller or change the plant | the kernel: it runs as uid 1001 with a read-only mapping and a read-only driver file | `src/web/tidal-web.c` (`procmgr_ability`, `setuid`) |
@@ -108,6 +108,20 @@ $ on -T tidal_ventd_t tidal-stat -A      # a compromised controller (root, contr
 {"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EBUSY","blower_cmd_rejected":true,"guard_hello":"EBUSY","fake_heartbeats":0,"guard_took_over_after_ms":-1,"attach_driver_path":"EPERM","attach_guard_name":"EEXIST","type":31}
 $ curl -X POST tidal:8080/api/action?do=rogue     # the web server itself (tidal_web_t, uid 1001)
 {"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"EPERM","fake_heartbeats":0,"guard_took_over_after_ms":-1,"attach_driver_path":"EPERM","attach_guard_name":"Invalid argument","type":32}
+```
+
+Root alone is not enough to become the guard either. The driver compares the type id that the kernel puts in
+every message (`ctp->info.type_id`) with `tidal_guard_t`, looked up in the booted policy (`secpol_open`,
+`secpol_get_type_id`; without a policy the check is skipped). Here a root process in the controller's type
+tries during the second in which no guard is registered:
+
+```
+# secure mode, 2026-12-05: crash the guard, then at once
+$ curl -X POST tidal:8080/api/action?do=crash_guard
+$ on -T tidal_ventd_t tidal-stat -A
+{"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"ENOENT",...,"attach_driver_path":"EPERM","type":31}
+lungsim: guard pid 3080215 gone, ventd keeps the blower
+lungsim: guard registered, pid 3207187          <- the restarted guard, in tidal_guard_t
 ```
 
 To build it yourself: `SECPOL=secure POLICY=$PWD/image/secpol/tidal.policy scripts/build-image.sh vm-secpol`.

@@ -33,6 +33,8 @@ read -rsp "myQNX password: " QNXPW; echo     # typed, not stored in your shell h
 unset QNXPW
 ```
 
+The client takes the password only as a command-line argument, so while it runs, other users on the same machine can see it with `ps`. Run these three commands on a machine (or WSL instance) that only you use.
+
 Build an image with an SSH key baked in:
 
 ```sh
@@ -219,6 +221,14 @@ Inside the VM nothing persists outside `/data` unless you copied it there.
 - A periodic loop that the **kernel** wakes, through a timer pulse on a private, fixed-priority channel, and a way to measure it honestly (period jitter, not distance to an ideal grid).
 - Evidence that on QNX **priority, not luck,** decides whether the loop is on time under load.
 - A supervisor that is told by the **kernel** when a worker dies (`_PULSE_CODE_DISCONNECT`), finds a hung one from heartbeats, takes the worker's identity from the kernel (`_msg_info.pid`) instead of trusting what it says, and uses one recovery path for both.
+
+## Exercises
+
+Each takes 10-20 minutes and uses only the three files from this codelab. Tidal's sources show one way to do each.
+
+1. **A server that stops after receiving.** Make `worker.c` also serve a request from `guard.c` (`MsgReceive`/`MsgReply`), freeze it with `slay -s STOP worker` while the guard waits for a reply, and watch the guard sit in `REPLY` in `pidin` even with `TimerTimeout`. Then add a second guard thread that kills the worker when a call has been pending for 10 ms. (Tidal: `gcall()` and `drv_watch()` in `src/guard/tidal-guard.c`.)
+2. **Tell "stopped" from "slow".** Before killing, read the worker's thread state with `devctl(fd, DCMD_PROC_TIDSTATUS, ...)` on `/proc/<pid>/as`: `STATE_STOPPED` is a hang, `STATE_RUNNING` or `STATE_READY` may only be a busy CPU. (Tidal: `drv_state()`.)
+3. **Do not count your own lateness.** In `guard.c`, if a tick arrives more than 5 ms late, the guard itself was not run; skip that interval when judging heartbeats, and never move a timestamp past "now" - the bug that cost Tidal 74 false takeovers in an hour. (Tidal: the `GUARD_PAUSE_NS` block.)
 
 ## Where to go next
 

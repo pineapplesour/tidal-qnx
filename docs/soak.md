@@ -7,6 +7,15 @@
 
 Nothing is injected: the patient breathes normally and the guard is armed. Every takeover or driver restart below is a false positive of the guard's 20 ms heartbeat timeout or 10 ms (50 ms if running) driver timeout. "VM not run" counts 1 kHz ticks of the simulated board that came more than 5 ms late: the hypervisor did not run the VM. On hardware that number is 0.
 
+Were the takeovers really VM pauses? All 3 fell in minutes in which the board also saw the VM not run (2 - 4
+times that minute), but so did most minutes without a takeover, so the correlation alone does not prove it. What
+does: with no fault injected, a takeover needs 20 ms without a heartbeat from a controller whose 1 kHz loop is
+the highest-priority work in its process and has nothing else to wait for; and the hour had 0 controller
+restarts, so each time the guard handed the blower back to the same, live controller - it had not hung, it
+had not been run. On hardware without a hypervisor the same code would see those pauses only if something at a higher
+priority held the CPU for 20 ms - which on this system is nothing but the board simulation. I expect 0 there, but
+it has not been measured.
+
 | minute | false takeovers | driver restarts | board watchdog trips | VM not run | guard tick held up | VTe (mL) |
 |---:|---:|---:|---:|---:|---:|---|
 | 1 | 0 | 0 | 0 | 2 | 1 | 541 - 544 |

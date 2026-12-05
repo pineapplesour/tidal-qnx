@@ -251,3 +251,14 @@ int tidal_rogue_probe(const tidal_shm_t *s, int fd, int hb_ms, char *out, size_t
              ename(r_hello), gc >= 0 ? hb_ms : 0, took_ms, ename(r_attach_hw), ename(r_attach_guard), secpol_type_id());
     return blocked;
 }
+
+/* Type id of a type in the security policy the system booted with, or 0 when the
+ * system runs without a policy (then callers skip the type check). */
+uint32_t tidal_policy_type(const char *name)
+{
+    secpol_file_t *h = secpol_open(NULL, 0);
+    if (!h) return 0;
+    uint32_t id = secpol_get_type_id(h, name);
+    secpol_close(h);
+    return id;
+}

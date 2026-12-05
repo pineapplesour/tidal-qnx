@@ -52,6 +52,13 @@ def check(path, t):
         m = re.search(r"median ([\d.]+) ms", line)
         if m and "kill" in line.lower() and "hand" not in line.lower() and m.group(1) != t["gap"][1]:
             flag(f"kill-gap median {m.group(1)}, report {t['gap'][1]}")
+        for w in re.findall(r"\b(?:worst|max(?:imum)?|longest) ([\d.]+) ms over \d+ kills", line):
+            if w not in (t["gap"][2], t["handback"][2]):
+                flag(f"worst {w} ms over the kills, report max {t['gap'][2]} (hand-back {t['handback'][2]})")
+        for tri in re.findall(r"([\d.]+) / ([\d.]+) / ([\d.]+)(?: ms)?", line):
+            if ("gap" in line.lower() or "kill" in line.lower()) and "earlier" not in line.lower() and tri not in (t["gap"], t["handback"]) \
+                    and all("." in x for x in tri) and float(tri[2]) < 50:
+                flag(f"min/median/max {'/'.join(tri)} matches neither {'/'.join(t['gap'])} nor {'/'.join(t['handback'])}")
         m = re.search(r"([\d.]+) - ([\d.]+) ms \(median ([\d.]+) ms\)", line)
         if m and (m.group(1), m.group(3), m.group(2)) not in (t["gap"], t["handback"]):
             flag(f"range {m.group(1)}-{m.group(2)} median {m.group(3)} matches neither the takeover "

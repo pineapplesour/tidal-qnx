@@ -67,6 +67,7 @@ static const char *ventd_path = "/data/tidal/bin/ventd";
 static const char *driver_path;          /* -d: restart the driver from here if it dies or hangs */
 static int lab_enabled;
 static tidal_settings_t gset;            /* the guard's own validated settings */
+static uint32_t ventd_type;              /* tidal_ventd_t under a security policy, else 0 */
 static slog2_buffer_t slog;
 #define LOG(sev, ...) do { slog2f(slog, 0, sev, __VA_ARGS__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
 
@@ -406,6 +407,7 @@ int main(int argc, char **argv)
     slog2_buffer_set_config_t cfg = { .buffer_set_name = "tidal-guard", .num_buffers = 1,
         .verbosity_level = SLOG2_INFO, .buffer_config = { { .buffer_name = "guard", .num_pages = 4 } } };
     slog2_register(&cfg, &slog, 0);
+    ventd_type = tidal_policy_type("tidal_ventd_t");
     signal(SIGCHLD, SIG_IGN);              /* children we start (ventd, the driver) are reaped by the kernel */
 
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
@@ -488,6 +490,7 @@ int main(int argc, char **argv)
                 struct _client_info *ci = NULL;
                 int st = ConnectClientInfoExt(info.scoid, &ci, 0) == -1 ? errno
                          : ci->cred.euid != 0 ? EPERM
+                         : (ventd_type && info.type_id != ventd_type) ? EPERM   /* policy: the controller's type */
                          : (ventd > 0 && info.pid != ventd && kill(ventd, 0) == 0) ? EBUSY : EOK;
                 ClientInfoExtFree(&ci);
                 if (st != EOK) {

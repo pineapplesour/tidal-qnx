@@ -34,6 +34,7 @@
 #include "tidal.h"
 
 static tidal_shm_t *shm;
+static uint32_t guard_type;      /* tidal_guard_t under a security policy, else 0 */
 static tidal_hwregs_t *hw;
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -157,6 +158,10 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
             int uid_ok = iofunc_client_info_ext(ctp, 0, &ci, 0) == EOK && ci && ci->cred.euid == 0;
             if (ci) iofunc_client_info_ext_free(&ci);
             if (!uid_ok) return EPERM;
+            /* Under the security policy root is not enough: the caller must also run
+             * in the guard's type, which only the start script can give it. A root
+             * controller (tidal_ventd_t) cannot register while the guard restarts. */
+            if (guard_type && ctp->info.type_id != guard_type) return EPERM;
         }
         if (auth_guard > 0 && auth_guard != caller) return EBUSY;
         pthread_mutex_lock(&mtx);
@@ -236,6 +241,7 @@ static int io_close_ocb(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb
 
 int main(int argc, char **argv)
 {
+    guard_type = tidal_policy_type("tidal_guard_t");
     (void)argc; (void)argv;
     shm = tidal_shm_map(1);
     if (!shm) {
