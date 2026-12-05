@@ -1,0 +1,84 @@
+/* Step 4-5: a supervisor that learns about worker death from the kernel,
+ * detects a hung worker from missing heartbeats, and respawns it.
+ * Build: qcc -Vgcc_ntox86_64 -o guard guard.c     Run: ./guard ./worker
+ * SPDX-License-Identifier: Apache-2.0 */
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <time.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+
+#define TICK      (_PULSE_CODE_MINAVAIL + 0)
+#define HEARTBEAT (_PULSE_CODE_MINAVAIL + 1)
+extern char **environ;
+
+static long long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+static pid_t start(char *path)
+{
+    pid_t pid;
+    char *argv[] = { path, NULL };
+    posix_spawn(&pid, path, NULL, NULL, argv, environ);
+    printf("guard: started %s pid %d\n", path, pid);
+    return pid;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: guard ./worker\n"); return 1; }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    /* name_attach() creates a channel that receives _PULSE_CODE_DISCONNECT
+     * whenever a client connection goes away - including when the client dies. */
+    name_attach_t *att = name_attach(NULL, "codelab/guard", 0);
+    int self = ConnectAttach(0, 0, att->chid, _NTO_SIDE_CHANNEL, 0);
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, self, 45, TICK, 0);
+    timer_t tid;
+    timer_create(CLOCK_MONOTONIC, &ev, &tid);
+    struct itimerspec its = { { 0, 10000000 }, { 0, 10000000 } };     /* check every 10 ms */
+    timer_settime(tid, 0, &its, NULL);
+
+    pid_t worker = start(argv[1]);
+    int worker_scoid = -1;
+    long long last_hb = now_ms();
+    union { struct _pulse p; struct _io_connect c; int hello; } msg;
+    struct _msg_info info;
+    for (;;) {
+        int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
+        if (rcvid > 0) {                                  /* a message, not a pulse */
+            if (msg.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+            worker_scoid = info.scoid;                    /* remember the worker's connection */
+            int ok = 1;
+            MsgReply(rcvid, EOK, &ok, sizeof ok);
+            continue;
+        }
+        if (rcvid < 0) continue;
+        switch (msg.p.code) {
+        case HEARTBEAT:
+            last_hb = now_ms();
+            break;
+        case _PULSE_CODE_DISCONNECT:
+            if (msg.p.scoid == worker_scoid) {
+                printf("guard: kernel says worker %d is gone -> respawn\n", worker);
+                worker = start(argv[1]);
+                worker_scoid = -1;
+                last_hb = now_ms();
+            }
+            ConnectDetach(msg.p.scoid);
+            break;
+        case TICK:
+            if (now_ms() - last_hb > 500) {
+                printf("guard: no heartbeat for 500 ms -> kill %d\n", worker);
+                kill(worker, SIGKILL);                    /* the disconnect pulse will follow */
+                last_hb = now_ms();
+            }
+            break;
+        }
+    }
+}

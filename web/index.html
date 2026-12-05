@@ -96,6 +96,19 @@ button{font:inherit}
 .note{font-size:12px;color:var(--g500);line-height:1.5;margin-top:10px}
 .full{grid-column:1/-1}
 .conn{font-size:12px;color:var(--g500)}
+/* bedside-monitor layout: a landscape screen shows everything at once, no scrolling */
+.stack{display:none}
+@media (min-width:1800px) and (min-aspect-ratio:3/2){
+  .top .in{max-width:none;padding:10px 24px}
+  .wrap{max-width:none;padding:14px 24px;grid-template-columns:minmax(0,1fr) 400px 430px;align-items:stretch;height:calc(100vh - 53px)}
+  .stack{display:flex;flex-direction:column;gap:16px;min-width:0;min-height:0}.col,.side{display:none}
+  .wave{height:calc((100vh - 300px)/3)}
+  .kpi .v{font-size:34px}
+  #cSet .row{padding:3px 0}#cSet .sub,#cRt .sub,#cFault .sub,#cWho .sub,#envNote{display:none}
+  #cRt .row{padding:4px 0}#hist{height:64px}.stats{margin:4px 0 8px}
+  .card{padding:16px 18px}
+  #cWho{flex:1;display:flex;flex-direction:column;min-height:0}#cWho .log{flex:1;max-height:none}
+}
 @media (max-width:1020px){.wrap{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(3,1fr)}}
 @media (max-width:560px){.wrap{padding:12px}.card{padding:16px;border-radius:16px}.kpis{grid-template-columns:repeat(2,1fr)}.kpi .v{font-size:24px}.wave{height:120px}.top .in{padding:10px 12px}.logo small{display:none}}
 </style>
@@ -114,7 +127,7 @@ button{font:inherit}
 
 <div class="wrap">
  <div class="col">
-  <main class="card" style="padding-bottom:16px">
+  <main class="card" id="cMain" style="padding-bottom:16px">
     <div class="alarm hi" id="almHi"><span>⚠</span><span id="almHiTxt"></span><span class="x"></span></div>
     <div class="alarm med" id="almMed"><span>!</span><span id="almMedTxt"></span><span class="x"><button class="btn sec" style="height:34px;width:auto;padding:0 12px;font-size:13px" onclick="act('ack')">Acknowledge</button></span></div>
     <div class="wave"><canvas id="cP"></canvas><span class="lab">Pressure · cmH₂O</span></div>
@@ -134,7 +147,7 @@ button{font:inherit}
       <div class="kpi"><div class="k">Control loop</div><div class="v"><span id="kHz">–</span><span class="u">Hz</span></div><div class="t" id="kHzT">jitter –</div></div>
     </div>
   </main>
-  <section class="card">
+  <section class="card" id="cRt">
     <h2>Real-time lab</h2>
     <p class="sub">Load the CPU and the driver, then take away the control loop's real-time priority. Numbers are measured inside the QNX target every cycle.</p>
     <div class="row"><div class="name">CPU + IPC storm<small id="stormTxt">4 busy threads + a devctl() flood on /dev/tidal/hw</small></div><button class="toggle warn" id="tStorm" onclick="tog('storm')"></button></div>
@@ -145,7 +158,7 @@ button{font:inherit}
       <div class="stat"><div class="k">jitter p99</div><div class="v" id="sP99">–</div></div>
       <div class="stat"><div class="k">missed cycles</div><div class="v" id="sMiss">–</div></div>
       <div class="stat"><div class="k">takeovers</div><div class="v" id="sTk">–</div></div>
-      <div class="stat"><div class="k">actuator gap</div><div class="v" id="sGap">–</div></div>
+      <div class="stat"><div class="k">last handover gap</div><div class="v" id="sGap">–</div></div>
       <div class="stat"><div class="k">worst cycle exec</div><div class="v" id="sExec">–</div></div>
     </div>
     <canvas id="hist"></canvas>
@@ -154,7 +167,7 @@ button{font:inherit}
   </section>
  </div>
   <aside class="side">
-    <section class="card">
+    <section class="card" id="cSet">
       <h2>Settings</h2>
       <p class="sub">Sent to <b>ventd</b> by QNX message passing. ventd validates every value; unsafe combinations are refused.</p>
       <div id="setRows"></div>
@@ -164,7 +177,7 @@ button{font:inherit}
       </div>
     </section>
 
-    <section class="card">
+    <section class="card" id="cFault">
       <h2>Fault lab</h2>
       <p class="sub">Break things on purpose and watch the waveform.</p>
       <div class="grid2">
@@ -177,7 +190,7 @@ button{font:inherit}
       </div>
       <button class="btn sec" style="margin-top:8px" onclick="fault('none')">Clear circuit faults</button>
     </section>
-  <section class="card">
+  <section class="card" id="cWho">
     <h2>Who is driving the blower?</h2>
     <p class="sub">Four QNX processes. Only tidal-guard may move actuator ownership; the driver enforces it.</p>
     <div class="arch">
@@ -199,6 +212,15 @@ button{font:inherit}
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
+/* landscape bedside layout: regroup the cards into three columns (CSS shows .stack only there) */
+(()=>{const mq=matchMedia("(min-width:1800px) and (min-aspect-ratio:3/2)");
+ const w=document.querySelector(".wrap"),col=document.querySelector(".col"),side=document.querySelector(".side");
+ const s1=document.createElement("div"),s2=document.createElement("div"),s3=document.createElement("div");s1.className=s2.className=s3.className="stack";
+ const place=()=>{if(mq.matches){w.append(s1,s2,s3);s1.append($("cMain"));s2.append($("cFault"),$("cWho"));s3.append($("cSet"),$("cRt"));}
+   else if(s1.parentNode){col.append($("cMain"),$("cRt"));side.append($("cSet"),$("cFault"),$("cWho"));s1.remove();s2.remove();s3.remove();}
+   window.dispatchEvent(new Event("resize"));};
+ mq.addEventListener("change",place);place();})();
+
 const WIN=10000;               // ms shown
 const buf=[];                  // [t,p,f,v,target,phase,owner,jit]
 let st=null, lastSt=null, tOff=null, lastRecv=0;
@@ -298,10 +320,10 @@ function onStatus(){
   $("kHz").textContent=hz?hz.toFixed(0):"–";
   // timing
   const h=s.timing.hist, tot=h.reduce((a,b)=>a+b,0);
-  const pct=q=>{let a=0;for(let i=0;i<h.length;i++){a+=h[i];if(a>=tot*q)return i===h.length-1?">504":((i+1)*8)+"";}return "–";};
-  $("kHzT").textContent="jitter p99 ≤ "+(tot?pct(.99):"–")+" µs";
-  $("sP50").innerHTML=(tot?"≤"+pct(.5):"–")+"<small>µs</small>";
-  $("sP99").innerHTML=(tot?"≤"+pct(.99):"–")+"<small>µs</small>";
+  const pct=q=>{let a=0;for(let i=0;i<h.length;i++){a+=h[i];if(a>=tot*q)return i===h.length-1?"> 504":"≤ "+((i+1)*8);}return "–";};
+  $("kHzT").textContent="jitter p99 "+(tot?pct(.99):"–")+" µs";
+  $("sP50").innerHTML=(tot?pct(.5):"–")+"<small>µs</small>";
+  $("sP99").innerHTML=(tot?pct(.99):"–")+"<small>µs</small>";
   $("sMiss").innerHTML=(s.timing.skipped+s.timing.miss)+"<small>/ "+fmtK(s.timing.cycles)+"</small>";
   $("sTk").textContent=s.guard.takeovers;
   $("sGap").innerHTML=(s.guard.gap_us/1000).toFixed(1)+"<small>ms</small>";
@@ -337,7 +359,7 @@ function onStatus(){
 function fmtK(n){return n>1e6?(n/1e6).toFixed(1)+"M":n>1e3?(n/1e3).toFixed(0)+"k":n;}
 
 /* ---------- drawing ---------- */
-function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);}return d;}
+function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);}return d;}
 function drawWave(id,idx,col,lo,hi,withTarget){
   const c=$(id),d=fit(c),g=c.getContext("2d"),W=c.width,H=c.height;
   g.clearRect(0,0,W,H);

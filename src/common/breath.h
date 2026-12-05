@@ -35,4 +35,26 @@ static inline int breath_in_insp(const tidal_settings_t *s, uint64_t t_ns, uint6
 {
     return (float)((int64_t)(t_ns - start_ns)) / 1e9f < s->ti_s;
 }
+
+/* Pressure-control law used by both ventd and the guard, so a backup breath
+ * is the same breath: PI on airway pressure plus a bounded feed-forward of the
+ * circuit drop (bounded so a leak cannot wind the blower up to full pressure). */
+#define PC_KP 0.6f
+#define PC_KI 25.0f           /* 1/s */
+#define PC_IMAX 10.0f
+#define PC_FFMAX 6.0f
+static inline float pc_law(float target, float paw, float flow_lpm, float *integ, float dt)
+{
+    float err = target - paw;
+    *integ += PC_KI * err * dt;
+    if (*integ > PC_IMAX) *integ = PC_IMAX;
+    if (*integ < -PC_IMAX) *integ = -PC_IMAX;
+    float ff = R_CIRCUIT * flow_lpm / 60.0f;
+    if (ff > PC_FFMAX) ff = PC_FFMAX;
+    if (ff < -PC_FFMAX) ff = -PC_FFMAX;
+    float u = target + ff + PC_KP * err + *integ;
+    if (u < 0) u = 0;
+    if (u > 60) u = 60;
+    return u;
+}
 #endif

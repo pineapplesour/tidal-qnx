@@ -1,0 +1,184 @@
+# Codelab: build a self-healing 1 kHz control loop on QNX 8.0
+
+**Time:** about 60 minutes · **Level:** you can write C and use a Linux shell · **Cost:** free (QNX Everywhere)
+
+Control software for machines that people depend on has two jobs: run on time, every time, and keep the machine safe when it does not. In this codelab you will build both halves on QNX OS 8.0, running in QEMU on a Linux laptop:
+
+1. a 1 kHz loop driven by a kernel timer pulse, and a measurement that shows whether it really runs on time;
+2. a demonstration of why its priority matters, with numbers;
+3. a supervisor that learns about a crashed worker **from the kernel**, detects a hung one from missing heartbeats, and replaces it.
+
+Everything here was run on QNX OS 8.0 (x86_64, QEMU/KVM) while writing it; the outputs shown are real. The same three patterns are the backbone of [Tidal](../README.md), a ventilator controller that keeps breathing when its software crashes.
+
+## What you need
+
+- A Linux host (Ubuntu 22.04/24.04 tested via WSL2) with `qemu-system-x86_64`. No root is needed if you use the user-mode networking shown below.
+- A free myQNX account and the **QNX Everywhere** non-commercial licence: <https://www.qnx.com/products/everywhere/>.
+- The three source files in [docs/codelab/](codelab/): `tick.c`, `guard.c`, `worker.c`.
+
+## Step 1 - QNX SDP 8.0 and a QEMU target (15 min)
+
+After requesting the licence, open the myQNX License Manager, click **Accept License**, then **Deploy** it to your own email. Download the QNX Software Center for Linux hosts and install SDP 8.0. The command-line client works well on headless machines:
+
+```sh
+./qnx-setup-*-linux.run --nox11 -- force-override disable-auto-start agree-to-license-terms ~/qnxsoftwarecenter
+cd ~/qnxsoftwarecenter/qnxsoftwarecenter
+./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' -syncLicenseKeys -activateAll
+./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' \
+    -installBaseline com.qnx.qnx800 -destination ~/qnx800
+./qnxsoftwarecenter_clt -myqnx.user YOU@example.com -myqnx.password '...' \
+    -destination ~/qnx800 -installPackage com.qnx.qnx800.host.mkqnximage
+```
+
+Build an image with an SSH key baked in:
+
+```sh
+source ~/qnx800/qnxsdp-env.sh
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/qnx_vm
+mkdir ~/qnxvm && cd ~/qnxvm
+mkqnximage --type=qemu --arch=x86_64 --ssh-ident=$HOME/.ssh/qnx_vm.pub --ram=512M --ip=10.0.2.15
+```
+
+`mkqnximage --run` expects a network bridge, which needs root. Instead, boot it with QEMU user-mode networking and forward SSH to port 2240:
+
+```sh
+qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 512M \
+  -drive file=output/disk-qemu.vmdk,if=ide -kernel output/ifs.bin \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2240-:22 -device virtio-net-pci,netdev=n0 \
+  -nographic -serial mon:stdio
+# in another terminal
+ssh -p 2240 -i ~/.ssh/qnx_vm root@127.0.0.1 uname -a
+```
+
+**Checkpoint:** `QNX noname 8.0.0 ... x86pc x86_64`. (If `/dev/kvm` is not writable, drop `-enable-kvm -cpu host`; everything still works, only slower.)
+
+## Step 2 - a loop that wakes on a timer pulse (10 min)
+
+On QNX a periodic task does not sleep and hope. You ask the kernel for a timer whose expiry is delivered as a **pulse** - a tiny, non-blocking message - to a channel you own, and you block on that channel:
+
+```c
+int chid = ChannelCreate(_NTO_CHF_PRIVATE | _NTO_CHF_FIXED_PRIORITY);
+int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+
+struct sigevent ev;
+SIGEV_PULSE_INIT(&ev, coid, 50, _PULSE_CODE_MINAVAIL, 0);
+timer_t tid;
+timer_create(CLOCK_MONOTONIC, &ev, &tid);
+struct itimerspec its = { .it_value = { 0, 1000000 }, .it_interval = { 0, 1000000 } };
+timer_settime(tid, 0, &its, NULL);
+
+for (;;) {
+    MsgReceivePulse(chid, &p, sizeof p, NULL);   /* one wake-up per millisecond */
+    /* read sensors, run the control law, command actuators */
+}
+```
+
+Two details worth understanding:
+
+- `_NTO_CHF_FIXED_PRIORITY`: normally a thread that receives a pulse runs at the pulse's priority. A fixed-priority channel keeps the priority you set for the thread, which makes the experiment in step 3 honest.
+- Measure **period jitter**, `|interval - period|`, not the distance to an ideal 1.000 ms grid. The timer period is a whole number of kernel ticks and, in a virtual machine, not exactly 1 ms; [tick.c](codelab/tick.c) estimates the true period from the run itself.
+
+Build on the host, copy, run at priority 50 FIFO:
+
+```sh
+qcc -Vgcc_ntox86_64 -Wall -o tick docs/codelab/tick.c
+scp -P 2240 -i ~/.ssh/qnx_vm tick root@127.0.0.1:/tmp/
+ssh -p 2240 -i ~/.ssh/qnx_vm root@127.0.0.1 'on -p 50f /tmp/tick'
+```
+
+**Checkpoint (our run):** `cycles 5000  mean period 1001.003 us  worst |jitter| 857.3 us  >50us: 538`
+
+Do not be alarmed by the worst case. This QEMU ran inside WSL2, which is itself a virtual machine; the outer hypervisor sometimes delivers a timer tick late. The useful numbers come from comparing conditions, which is the next step.
+
+## Step 3 - why priority matters (5 min)
+
+Start three CPU hogs at priority 10 round-robin, then run the same loop twice, once above them and once among them:
+
+```sh
+for i in 1 2 3; do on -p 10r sh -c 'while :; do :; done' & done
+on -p 50f /tmp/tick      # loop above the load
+on -p 10r /tmp/tick      # loop at the same priority as the load
+slay -f sh               # stop the hogs (inside the VM only)
+```
+
+**Our run (2 vCPU):**
+
+| loop priority | cycles with jitter > 50 us | worst jitter |
+|---|---|---|
+| idle system, 50 FIFO | 538 of 5000 | 0.86 ms |
+| 3 hogs at 10 RR, loop 50 FIFO | 287 of 5000 | 1.08 ms |
+| 3 hogs at 10 RR, loop 10 RR | **4999 of 5000** | **7.0 ms** |
+
+Above the load, the hogs do not exist as far as the loop is concerned. At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment drops the ventilator's control loop from about 1000 Hz to about 225 Hz (see the [test report](test-report.md)).
+
+## Step 4 - a supervisor that hears about crashes from the kernel (15 min)
+
+A watchdog that only counts heartbeats has to wait for a timeout before it can act. QNX can do better. When a process dies, the kernel cleans up its connections, and any channel created by `name_attach()` receives a `_PULSE_CODE_DISCONNECT` pulse for each connection that went away. The supervisor learns of the crash immediately, for any cause: a segfault, `kill -9`, an assertion.
+
+The worker ([worker.c](codelab/worker.c)) finds the supervisor by name, introduces itself, and sends a heartbeat pulse every millisecond:
+
+```c
+int coid = name_open("codelab/guard", 0);
+MsgSend(coid, &hello, sizeof hello, &ok, sizeof ok);     /* guard records our connection */
+for (unsigned n = 0;; n++) {
+    MsgSendPulse(coid, 40, HEARTBEAT, (int)n);
+    usleep(1000);
+}
+```
+
+The supervisor ([guard.c](codelab/guard.c)) receives three kinds of input on one channel - messages, heartbeat pulses, and its own 10 ms timer pulse - and the kernel's disconnect pulse:
+
+```c
+name_attach_t *att = name_attach(NULL, "codelab/guard", 0);
+...
+int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
+if (rcvid > 0) {                       /* hello: remember which connection is the worker */
+    worker_scoid = info.scoid;
+    MsgReply(rcvid, EOK, &ok, sizeof ok);
+}
+switch (msg.p.code) {                  /* pulses */
+case HEARTBEAT:              last_hb = now_ms(); break;
+case _PULSE_CODE_DISCONNECT: if (msg.p.scoid == worker_scoid) worker = start(path);
+                             ConnectDetach(msg.p.scoid); break;
+case TICK:                   if (now_ms() - last_hb > 500) kill(worker, SIGKILL); break;
+}
+```
+
+Note the hang path: the supervisor only kills the frozen worker. The respawn then happens through the same disconnect path as a crash, so there is one recovery path to test, not two.
+
+```sh
+qcc -Vgcc_ntox86_64 -Wall -o guard docs/codelab/guard.c
+qcc -Vgcc_ntox86_64 -Wall -o worker docs/codelab/worker.c
+# copy both, then on the target:
+./guard ./worker &
+kill -9 $(pidin -p worker -f a | tail -1)        # crash it
+kill -STOP $(pidin -p worker -f a | tail -1)     # freeze it
+```
+
+**Checkpoint (our run):**
+
+```
+guard: started ./worker pid 888861
+worker 888861: connected
+guard: kernel says worker 888861 is gone -> respawn
+guard: started ./worker pid 917534
+worker 917534: connected
+guard: no heartbeat for 500 ms -> kill 917534
+guard: kernel says worker 917534 is gone -> respawn
+guard: started ./worker pid 954399
+worker 954399: connected
+```
+
+## Step 5 - make the takeover invisible (reading, 10 min)
+
+Restarting a crashed controller is not enough if the machine stops in between. Tidal adds three things on top of steps 2-4; each is a few lines you can read:
+
+1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). In the acceptance tests the blower is left without a command for 1.7 to 2.8 ms.
+2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager; every `devctl()` carries the sender's pid in `ctp->info.pid`, and only the supervisor's pid may change the owner ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). A half-dead controller cannot fight the backup.
+3. **State lives outside the process.** Breath timing, integrated volume and the controller's last command sit in shared memory, so both the backup and the respawned controller (`ventd -r`) continue the breath already in progress, and control is handed back only at the start of an exhalation after 200 ms of steady heartbeats.
+
+## Where to go next
+
+- Run Tidal and press **Kill controller** in its dashboard: [README](../README.md#build-and-run).
+- Run `tests/acceptance.py` to see the same behaviours checked automatically.
+- Capture a kernel trace of the takeover with `tracelogger` and open it in the QNX Momentics System Profiler to see the disconnect pulse arrive.

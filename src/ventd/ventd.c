@@ -31,8 +31,6 @@
 #include "tidal.h"
 #include "breath.h"
 
-#define KP 0.6f
-#define KI 25.0f          /* 1/s */
 #define HB_MISS_LIMIT 3
 #define CAL_CYCLES 1000     /* cycles used to estimate the true timer period */
 
@@ -241,6 +239,15 @@ static void *control_thread(void *arg)
             double k = iv / p_est;
             uint64_t kk = k < 1.5 ? 1 : (uint64_t)(k + 0.5);
             ticks += kk;
+            if (ncyc > CAL_CYCLES && k < 0.25) {
+                /* a timer pulse that queued up while this thread could not run
+                 * (e.g. demoted below a CPU storm): it is stale, so do not run a
+                 * control cycle on it - count it as a missed cycle and wait for
+                 * the next fresh tick instead of bursting through the backlog */
+                atomic_fetch_add(&shm->skipped, 1);
+                prev_wake = now;
+                continue;
+            }
             if (ncyc > CAL_CYCLES) {
                 if (kk > 1) atomic_fetch_add(&shm->skipped, kk - 1);
                 double d = iv - (double)kk * p_est;
@@ -302,24 +309,14 @@ static void *control_thread(void *arg)
             target = s.peep_cmh2o;
         }
 
-        /* ---- PI + feed-forward of circuit drop ---- */
-        float err = target - paw;
+        /* ---- PI + bounded feed-forward (shared with the guard, breath.h) ---- */
         if (mine) {
-            integ += KI * err * dt;
-            if (integ > 10) integ = 10;
-            if (integ < -10) integ = -10;
+            u = pc_law(target, paw, flow, &integ, dt);
         } else {
             integ = 0;                                     /* standby: start bumpless */
+            float z = 0;
+            u = pc_law(target, paw, flow, &z, 0);
         }
-        /* feed-forward of the circuit pressure drop, bounded so a leak cannot
-         * wind the blower up to full pressure (a disconnect would otherwise
-         * produce a pressure spike at reconnection) */
-        float ff = R_CIRCUIT * flow / 60.0f;
-        if (ff > 6.0f) ff = 6.0f;
-        if (ff < -6.0f) ff = -6.0f;
-        u = target + ff + KP * err + integ;
-        if (u < 0) u = 0;
-        if (u > 60) u = 60;
 
         /* ---- volume, monitoring, alarms ---- */
         if (mine) {

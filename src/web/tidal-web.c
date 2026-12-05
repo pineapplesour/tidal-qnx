@@ -65,6 +65,7 @@ static int storm_n;
 static void *storm_spin(void *arg)
 {
     (void)arg;
+    pthread_setname_np(0, "storm-cpu");
     struct sched_param sp = { .sched_priority = PRIO_STORM };
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
     volatile uint64_t x = 0;
@@ -78,6 +79,7 @@ static void *storm_spin(void *arg)
 static void *storm_ipc(void *arg)
 {
     (void)arg;
+    pthread_setname_np(0, "storm-devctl");
     struct sched_param sp = { .sched_priority = PRIO_STORM };
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
     int fd = open(TIDAL_HW_PATH, O_RDWR);

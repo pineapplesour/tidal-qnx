@@ -1,0 +1,5 @@
+# Start the Tidal ventilator stack once the data partition is mounted.
+if [ -x /data/tidal/start.sh ]; then
+    echo "---> Starting Tidal"
+    /data/tidal/start.sh > /tmp/tidal-start.log 2>&1 &
+fi

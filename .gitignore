@@ -2,3 +2,4 @@ build/
 *.o
 /vm/
 .DS_Store
+__pycache__/

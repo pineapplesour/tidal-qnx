@@ -1,0 +1,9 @@
+# Tidal binaries and start script, placed on the data partition (/data/tidal)
+[uid=0 gid=0 dperms=755 type=dir] /tidal
+[uid=0 gid=0 dperms=755 type=dir] /tidal/bin
+[uid=0 gid=0 perms=755] /tidal/bin/lungsim=@BUILD@/lungsim
+[uid=0 gid=0 perms=755] /tidal/bin/ventd=@BUILD@/ventd
+[uid=0 gid=0 perms=755] /tidal/bin/tidal-guard=@BUILD@/tidal-guard
+[uid=0 gid=0 perms=755] /tidal/bin/tidal-web=@BUILD@/tidal-web
+[uid=0 gid=0 perms=755] /tidal/bin/tidal-stat=@BUILD@/tidal-stat
+[uid=0 gid=0 perms=755] /tidal/start.sh=@REPO@/image/tidal-start.sh

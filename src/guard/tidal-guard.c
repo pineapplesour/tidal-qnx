@@ -163,7 +163,7 @@ int main(int argc, char **argv)
                 if (state == ST_MONITOR && atomic_load(&shm->guard_armed)) {
                     /* no need to wait for a heartbeat timeout: the kernel told us it is gone */
                     takeover(now, "controller process died");
-                    state = ST_BACKUP; backup_since = now; integ = 0;
+                    state = ST_BACKUP; backup_since = now; integ = shm->integ;
                     atomic_store(&shm->guard_state, state);
                 }
             }
@@ -202,7 +202,7 @@ int main(int argc, char **argv)
                 takeover(now, over_ms > 50 ? "overpressure" : "missed heartbeats");
                 state = ST_BACKUP;
                 backup_since = now;
-                integ = 0;
+                integ = shm->integ;
                 if (!hb_ok && !dead_since) dead_since = now;
                 over_ms = 0;
             }
@@ -229,11 +229,7 @@ int main(int argc, char **argv)
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
         shm->vol_disp += flow / 60.0f * dt * 1000.0f;
         if (shm->vol_disp < 0) shm->vol_disp = 0;
-        float err = target - paw;
-        integ += 20.0f * err * dt;
-        if (integ > 8) integ = 8;
-        if (integ < -8) integ = -8;
-        float u = target + R_CIRCUIT * flow / 60.0f + 0.5f * err + integ;
+        float u = pc_law(target, paw, flow, &integ, dt);   /* same law as ventd */
         if (paw > s.alarm_ppeak) u = s.peep_cmh2o;          /* never push past the limit */
         if (u < 0) u = 0;
         if (u > 60) u = 60;
