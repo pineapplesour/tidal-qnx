@@ -234,6 +234,6 @@ uint64_t tidal_now_ns(void);
 void tidal_default_settings(tidal_settings_t *s);
 int  tidal_set_fifo(int prio);
 void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f);
-int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n);
+int tidal_rogue_probe(const tidal_shm_t *s, int fd, int hb_ms, char *out, size_t n);
 
 #endif

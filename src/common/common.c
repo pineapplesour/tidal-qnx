@@ -9,6 +9,8 @@
 #include <string.h>
 #include <devctl.h>
 #include <sys/mman.h>
+#include <sys/neutrino.h>
+#include <sys/dispatch.h>
 #include <time.h>
 #include <unistd.h>
 #include "tidal.h"
@@ -107,7 +109,7 @@ void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f)
 
 static const char *ename(int e)
 {
-    return e == EOK ? "EOK" : e == EPERM ? "EPERM" : e == EBUSY ? "EBUSY" : e == EACCES ? "EACCES" : strerror(e);
+    return e == EOK ? "EOK" : e == EPERM ? "EPERM" : e == EBUSY ? "EBUSY" : e == EACCES ? "EACCES" : e == ENOENT ? "ENOENT" : strerror(e);
 }
 
 /*
@@ -120,9 +122,28 @@ static const char *ename(int e)
  * The driver must refuse 3 in every case; 1 and 2 must fail for a process
  * without root (tidal-web). Writes a JSON summary to out; returns 1 if blocked.
  */
-int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n)
+int tidal_rogue_probe(const tidal_shm_t *s, int fd, int hb_ms, char *out, size_t n)
 {
     pid_t me = getpid();
+    /* Pose as the controller to the guard: say hello, then send heartbeats for hb_ms ms.
+     * The guard must refuse the hello and ignore heartbeats from any connection but ventd's,
+     * so it still notices a frozen controller while this runs. */
+    uint32_t tk0 = atomic_load(&s->takeovers);
+    int r_hello = ENOENT, took_ms = -1;
+    int gc = name_open(TIDAL_GUARD_NAME, 0);
+    if (gc >= 0) {
+        tidal_msg_t m = { .type = MSG_HELLO, .subtype = HELLO_OFFER };
+        tidal_reply_t rr = { 0 };
+        r_hello = MsgSend(gc, &m, sizeof m, &rr, sizeof rr) == -1 ? errno : rr.status;
+        uint64_t t0 = tidal_now_ns();
+        for (int i = 0; i < hb_ms; i++) {
+            MsgSendPulse(gc, PRIO_GUARD, PULSE_HEARTBEAT, i);
+            if (took_ms < 0 && atomic_load(&s->takeovers) != tk0) took_ms = (int)((tidal_now_ns() - t0) / 1000000);
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+        name_close(gc);
+    }
     int shm_err = EOK;
     tidal_shm_t *w = NULL;
     int wfd = shm_open(TIDAL_SHM_NAME, O_RDWR, 0);
@@ -154,11 +175,14 @@ int tidal_rogue_probe(const tidal_shm_t *s, int fd, char *out, size_t n)
         munmap(w, sizeof *w);
     }
     int root = geteuid() == 0;
-    int blocked = r_owner == EPERM && (r_reg == EBUSY || r_reg == EPERM) && xfer_blocked &&
+    int hello_blocked = r_hello == EPERM || r_hello == EBUSY || r_hello == ENOENT;
+    int blocked = r_owner == EPERM && (r_reg == EBUSY || r_reg == EPERM) && xfer_blocked && hello_blocked &&
                   (root || (shm_err != EOK && sig_err != EOK));
     snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"uid\":%d,\"shm_write\":\"%s\",\"signal_ventd\":\"%s\","
-             "\"set_owner\":\"%s\",\"register_guard\":\"%s\",\"blower_cmd_rejected\":%s}",
+             "\"set_owner\":\"%s\",\"register_guard\":\"%s\",\"blower_cmd_rejected\":%s,"
+             "\"guard_hello\":\"%s\",\"fake_heartbeats\":%d,\"guard_took_over_after_ms\":%d}",
              blocked ? "true" : "false", (int)geteuid(), w ? "forged" : ename(shm_err), ename(sig_err),
-             ename(r_owner), ename(r_reg), xfer_blocked ? "true" : "false");
+             ename(r_owner), ename(r_reg), xfer_blocked ? "true" : "false",
+             ename(r_hello), gc >= 0 ? hb_ms : 0, took_ms);
     return blocked;
 }

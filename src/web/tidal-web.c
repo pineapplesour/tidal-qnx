@@ -324,9 +324,9 @@ static void handle_action(int fd, const char *q)
     }
     if (!strcmp(a, "storm_on")) storm_set(1);
     else if (!strcmp(a, "storm_off")) storm_set(0);
-    else if (!strcmp(a, "rogue")) {
-        char b[320];
-        tidal_rogue_probe(shm, hw_fd, b, sizeof b);
+    else if (!strcmp(a, "rogue") || !strcmp(a, "rogue_hb")) {
+        char b[400];
+        tidal_rogue_probe(shm, hw_fd, a[5] ? 500 : 0, b, sizeof b);
         reply(fd, "200 OK", "application/json", b, strlen(b));
         return;
     } else if (!strcmp(a, "ack")) {

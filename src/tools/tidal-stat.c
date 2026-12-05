@@ -69,13 +69,13 @@ int main(int argc, char **argv)
         if (opt == 'A') {                     /* act like a compromised process */
             int fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC);
             if (fd >= 0 && drop_uid > 0 && (setgid(drop_uid) < 0 || setuid(drop_uid) < 0)) { perror("setuid"); return 1; }
-            char b[256];
+            char b[400];
             if (fd < 0) {                     /* without root we cannot even open the driver */
                 printf("{\"ok\":true,\"blocked\":true,\"uid\":%d,\"open_driver\":\"%s\"}\n",
                        (int)geteuid(), errno == EACCES ? "EACCES" : strerror(errno));
                 return 0;
             }
-            int ok = tidal_rogue_probe(s, fd, b, sizeof b);
+            int ok = tidal_rogue_probe(s, fd, 0, b, sizeof b);
             printf("%s\n", b);
             return ok ? 0 : 2;
         }

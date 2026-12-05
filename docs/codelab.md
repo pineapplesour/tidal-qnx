@@ -108,13 +108,13 @@ kill $pids                # stop the hogs
 
 | loop priority | cycles with jitter > 50 us | worst jitter |
 |---|---|---|
-| idle system, 50 FIFO | 675 / 704 / 1160 of 5000 | 0.8 - 2.0 ms |
+| no hogs, 50 FIFO | 675 / 704 / 1160 of 5000 | 0.8 - 2.0 ms |
 | 3 hogs at 10 RR, loop 50 FIFO | 241 / 310 / 340 of 5000 | 1.2 - 4.5 ms |
 | 3 hogs at 10 RR, loop 10 RR | **4999 of 5000** | **7.0 ms** |
 
 How to read this table:
 
-- **Loop above the load (row 2 vs row 1).** The hogs do not make the loop late. It even had *fewer* late cycles than on the idle system, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while busy hogs keep the CPUs awake (real hardware shows a similar effect from CPU sleep states). The worst case grew to 4.5 ms in one run because the outer hypervisor paused the whole VM, which no priority inside the guest can prevent.
+- **Loop above the load (row 2 vs row 1).** The hogs do not make the loop late. It even had *fewer* late cycles than with no hogs, in every run. That is the virtual machine, not QNX: an idle virtual CPU halts, and waking it for the next tick costs a round trip through the hypervisor, while busy hogs keep the CPUs awake (real hardware shows a similar effect from CPU sleep states). The worst case grew to 4.5 ms in one run because the outer hypervisor paused the whole VM, which no priority inside the guest can prevent.
 - **Loop among the load (row 3).** At the same priority, the loop waits for round-robin time slices and every single cycle is late. In Tidal the same experiment starves the ventilator's control loop from 1000 Hz to about 240 Hz, and its supervisor treats that as a failure and takes over (see the [test report](test-report.md), tests 9 and 10).
 
 On real hardware, measure the same three rows again: only rows 1 and 2 should move closer together.
@@ -186,7 +186,7 @@ worker 954399: connected
 
 Restarting a crashed controller is not enough if the machine stops in between. Tidal adds three things on top of steps 2-4; each is a few lines you can read:
 
-1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). It sends its first command right away instead of waiting for its next tick; over 20 kills the blower was left without a command for 0.58 - 1.57 ms (median 0.97 ms), and a [kernel trace](takeover-trace.md) shows each step.
+1. **The supervisor drives while the worker is gone.** `tidal-guard` takes the actuator the moment it receives the disconnect pulse and continues the breath in progress with the same control law as the controller ([src/guard/tidal-guard.c](../src/guard/tidal-guard.c)). It sends its first command right away instead of waiting for its next tick; over 100 kills the blower was left without a command for 0.44 - 2.51 ms (median 0.93 ms), and a [kernel trace](takeover-trace.md) shows each step.
 2. **The driver enforces who may drive.** `/dev/tidal/hw` is a resource manager, and every `devctl()` arrives with the sender's pid in `ctp->info.pid`, filled in by the kernel. The supervisor registers itself once (`DCMD_TIDAL_REGISTER_GUARD`; the driver checks with `iofunc_client_info_ext()` that the caller runs as root); from then on only that pid may change the owner, and only the controller pid the supervisor names may command the blower ([src/lungsim/lungsim.c](../src/lungsim/lungsim.c), `io_devctl`). The driver never takes authority from shared memory, so a misbehaving controller that scribbles over it still cannot fight the backup - `tidal-stat -A` tries exactly that. And when the supervisor itself dies, the driver sees its file close (`close_ocb`) and gives the blower back to the controller.
 3. **State lives outside the process.** Breath timing, integrated volume and the controller's last command sit in shared memory, so both the backup and the respawned controller (`ventd -r`) continue the breath already in progress, and control is handed back only at the start of an exhalation after 200 ms of steady heartbeats.
 

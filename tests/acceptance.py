@@ -8,7 +8,7 @@ Every test drives the real system through the same HTTP API the dashboard uses,
 records the live 250 Hz waveform from /stream, and judges the result from the
 numbers measured on the QNX target. Python standard library only.
 """
-import argparse, json, math, sys, threading, time, urllib.request
+import argparse, json, math, os, sys, threading, time, urllib.request
 from datetime import datetime, timezone
 
 ALM = {1: "HIGH_PRESSURE", 2: "LOW_VT", 4: "APNEA", 8: "DISCONNECT", 16: "OCCLUSION",
@@ -151,9 +151,13 @@ def run(t):
 
     # ---------------------------------------------------------------- 4
     baseline(t)
+    t.wait_until(lambda s: not (s["alarms"] & 8), 5)   # start from a state without the alarm
+    pre = t.state()
     t.post("/api/patient?fault=disconnect")
     t0 = time.monotonic()
     s = t.wait_until(lambda s: s["alarms"] & 8, 5)
+    if os.environ.get("TIDAL_DEBUG"):
+        print("DBG pre", pre["alarms"], pre["patient"], "at", s and s["alarms"], s and s["patient"], flush=True)
     d_detect = time.monotonic() - t0
     t.post("/api/patient?fault=none")
     s2 = t.wait_until(lambda s: not (s["alarms"] & 8), 8)
@@ -273,11 +277,12 @@ def run(t):
     time.sleep(1)
     s = t.state()
     check("An unprivileged process cannot write the shared state, signal the controller or take the blower",
-          r.get("blocked") is True and r.get("uid", 0) != 0 and s["driving"] == 1 and s["alarms"] == 0,
+          r.get("blocked") is True and r.get("uid", 0) != 0 and r.get("guard_hello") == "EPERM"
+          and s["driving"] == 1 and s["alarms"] == 0,
           f"tidal-web runs as uid {r.get('uid')}: opening /tidal_state for writing -> {r.get('shm_write')}, "
           f"kill(ventd) -> {r.get('signal_ventd')}, SET_OWNER -> {r.get('set_owner')}, "
-          f"REGISTER_GUARD -> {r.get('register_guard')}, blower command rejected: {r.get('blower_cmd_rejected')}; "
-          f"ventd kept control, alarms {alarms(s)}")
+          f"REGISTER_GUARD -> {r.get('register_guard')}, blower command rejected: {r.get('blower_cmd_rejected')}, "
+          f"hello to the guard as the controller -> {r.get('guard_hello')}; ventd kept control, alarms {alarms(s)}")
 
     # ---------------------------------------------------------------- 13
     baseline(t)
@@ -341,6 +346,21 @@ def run(t):
           f"{r.get('register_guard')}, SET_OWNER -> {r.get('set_owner')}, blower command rejected: "
           f"{r.get('blower_cmd_rejected')}; the restarted guard registered: {s is not None}")
 
+
+    # ---------------------------------------------------------------- 16
+    baseline(t)
+    s0 = t.state()
+    tk0 = s0["guard"]["takeovers"]
+    t.post("/api/action?do=hang")
+    r = t.post("/api/action?do=rogue_hb")       # 500 fake heartbeats, 1 per ms, right after the freeze
+    s2 = t.wait_until(lambda s: s["guard"]["restarts"] > s0["guard"]["restarts"] and s["driving"] == 1, 8)
+    took = r.get("guard_took_over_after_ms", -1)
+    check("Fake heartbeats cannot hide a frozen controller",
+          r.get("guard_hello") == "EPERM" and r.get("fake_heartbeats") == 500 and 0 <= took < 100 and s2 is not None,
+          f"controller frozen, then tidal-web (uid {r.get('uid')}) said hello to the guard as the controller -> "
+          f"{r.get('guard_hello')} and sent {r.get('fake_heartbeats')} heartbeat pulses at 1 kHz; the guard counts "
+          f"heartbeats only from ventd's own connection and took over {took} ms into the fake stream; "
+          f"frozen controller replaced: {s2 is not None}")
 
     baseline(t)
     return res

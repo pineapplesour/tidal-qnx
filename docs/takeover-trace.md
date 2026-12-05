@@ -17,10 +17,10 @@ Run: 2026-12-05, QNX OS 8.0 x86_64 in QEMU/KVM (inside WSL2), 2 vCPU. Pids: `ven
 |---:|---|---|---|---|
 | -772.1 | 0 | ventd | `MsgSendv` → driver, `DCMD_TIDAL_XFER` | last blower command from the controller |
 | 0.0 | 0 | tidal-guard | `SignalKill(ventd, 9)` | the fault lab's "kill" request, carried out by the guard (it runs at tidal-web's priority 12 while it handles the request: priority inheritance) |
-| 6.8 | 0 | ventd | `THDEAD` tid 1 (prio 20), tid 3 (prio 50) | the control loop and the settings thread are gone |
-| 18 - 38 | 0 | ventd | `MsgSendv` `_IO_CLOSE` on coid 0-3 | the kernel closes the dead process's files, including its connection to `/dev/tidal/hw` |
+| 6.8 | 0 | ventd | `THDEAD` tid 1 (prio 20), tid 3 (prio 50); tid 2 destroyed | the main thread, the control loop and the settings thread are gone |
+| 18 - 38 | 0 | ventd | `MsgSendv` `_IO_CLOSE` on coid 0-3 | the kernel closes the dead process's files, including its connection to `/dev/tidal/hw`; it does this from a teardown thread inside the dying process, which reuses tid 1 (prio 12, round robin) |
 | 125.1 | 0 | tidal-guard | timer pulse, `DCMD_TIDAL_XFER` (read only) | a normal 1 kHz monitoring tick: the guard does not know yet |
-| 311.6 | 0 | ventd | `THDEAD` tid 1 (prio 12) | process teardown finished |
+| 311.6 | 0 | ventd | `THDEAD` tid 1 (prio 12) | the teardown thread ends: process teardown finished |
 | **371.3** | 1 | tidal-guard | **pulse on ventd's connection (`_PULSE_CODE_DISCONNECT`)** | the kernel tells the guard the controller is gone; no timeout involved |
 | **374.2** | 1 | tidal-guard | `MsgSendv` → driver, `DCMD_TIDAL_SET_OWNER(GUARD)` | ownership switched 2.9 µs after the pulse |
 | **462.2** | 1 | tidal-guard | `MsgSendv` → driver, `DCMD_TIDAL_XFER` | first backup blower command, without waiting for the next tick |
@@ -30,12 +30,11 @@ The blower went **1.23 ms** without a command in this run: 0.77 ms since the con
 was killed, plus 0.46 ms from the kill to the guard's first command. About 80 % of that 0.46 ms (0.37 ms) is process
 teardown before the kernel sends the disconnect pulse; detection to first command took 91 µs.
 
-Over 20 kills at different points of the breath (`tests/gap_stats.py`), the takeover gap measured inside
-the driver was **0.58 / 0.97 / 1.57 ms** (min / median / max) with this change, and 0.90 / 1.48 / 2.09 ms
-before it, when the guard waited for its next timer tick; full table in [gap-stats.md](gap-stats.md).
-One earlier 20-kill run had a single 74.6 ms takeover gap (airway pressure stayed at PEEP; the blower's
-motor lag and the lung's compliance absorb a pause that short). That run did not yet record whether the guard itself was paused; `gap_stats.py` now logs
-the longest interval between the guard's own 1 kHz ticks, so a repeat can tell a paused VM from a slow
-takeover. The cause of that one outlier is unconfirmed.
+Over 100 kills at different points of the breath (`tests/gap_stats.py -n 100`), the takeover gap measured
+inside the driver was **0.44 / 0.93 / 2.51 ms** (min / median / max), 100/100 recovered; before the guard sent its
+first command without waiting for its next tick it was 0.90 / 1.48 / 2.09 ms over 20 kills. Full table in
+[gap-stats.md](gap-stats.md). One earlier 20-kill run had a single 74.6 ms gap (airway pressure stayed at PEEP).
+That run did not record the guard's own tick pauses; `gap_stats.py` now does, and in 100 kills the gap did not
+recur and the guard's slowest tick was 4.8 ms. A paused VM is the likely cause; it is not proven.
 
 The `.kev` file (3.6 MB) is not committed; the script regenerates it.

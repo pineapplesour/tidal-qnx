@@ -11,6 +11,8 @@ that forges shared state - can it take the blower away from the process that sho
 | Only the controller pid the guard named may command the blower | the driver, same mechanism | `DCMD_TIDAL_XFER` |
 | Registering as the guard needs the driver open for writing **and** effective uid 0, and only one guard at a time | the driver, using the kernel's credentials of the caller (`iofunc_client_info_ext`) | `DCMD_TIDAL_REGISTER_GUARD` |
 | A dead guard frees the registration, and the blower goes back to the controller | the driver's `close_ocb` handler: the kernel closes a dead process's files | `io_close_ocb` |
+| Only a root process may say hello to the guard as the controller, and not while the current controller is alive | the guard, from the kernel's credentials of the connection (`ConnectClientInfoExt`) and `kill(ventd, 0)` | `src/guard/tidal-guard.c`, `MSG_HELLO` |
+| Only heartbeats on the controller's own connection count | the guard compares the pulse's `scoid` with the one recorded at hello | `PULSE_HEARTBEAT` |
 | Every command that changes the plant needs a write-mode open | the driver (`ocb->ioflag & _IO_FLAG_WR`) | `io_devctl` |
 | The web server cannot write shared state, signal the controller or change the plant | the kernel: it runs as uid 1001 with a read-only mapping and a read-only driver file | `src/web/tidal-web.c` (`procmgr_ability`, `setuid`) |
 | Faults in the demo (kill, freeze, demote, crash the guard, circuit faults) happen only if the guard allows it | the guard, which carries out every fault-lab request, only when started with `-L` | `src/guard/tidal-guard.c` |
@@ -29,13 +31,13 @@ if it can, signals the controller, asks the driver to move ownership, registers 
 ```
 # root: can forge shared memory and signal ventd, but the driver still refuses
 $ tidal-stat -A
-{"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EBUSY","blower_cmd_rejected":true}
+{"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EBUSY","blower_cmd_rejected":true,"guard_hello":"EBUSY","fake_heartbeats":0,"guard_took_over_after_ms":-1}
 
 # opened the driver for writing as root, then dropped to uid 1001
 $ tidal-stat -U 1001 -A
-{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true}
+{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"EPERM","fake_heartbeats":0,"guard_took_over_after_ms":-1}
 
-# same, during the ~1 s while no guard is registered (guard just crashed, not yet restarted)
+# same, during the ~1 s while no guard is registered (guard just crashed, not yet restarted; recorded before the hello check existed)
 $ pidin -F "%N" | grep -c tidal-guard
 0
 $ tidal-stat -U 1001 -A
@@ -47,9 +49,15 @@ lungsim: guard registered, pid 13336595
 $ on -u 1001:1001 tidal-stat -A
 {"ok":true,"blocked":true,"uid":1001,"open_driver":"EACCES"}
 
-# the web server's own attempt, through its API (acceptance tests 12 and 15)
+# the web server's own attempt, through its API (acceptance tests 12, 15 and 16)
 $ curl -X POST tidal:8080/api/action?do=rogue
-{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true}
+{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"EPERM","fake_heartbeats":0,"guard_took_over_after_ms":-1}
+
+# freeze the controller, then pose as it with 500 fake heartbeats (acceptance test 16)
+$ curl -X POST tidal:8080/api/action?do=hang; curl -X POST tidal:8080/api/action?do=rogue_hb
+{"ok":true,"error":""}{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"EPERM","fake_heartbeats":500,"guard_took_over_after_ms":15}
+guard: refused hello from pid 14213137 (Operation not permitted)
+guard: TAKEOVER (missed heartbeats), owner switched 72 us after detection
 ```
 
 ## What is not covered

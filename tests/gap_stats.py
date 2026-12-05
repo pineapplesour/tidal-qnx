@@ -23,12 +23,20 @@ def main():
     baseline(t)
     started = datetime.now(timezone.utc)
     rows = []
+    unprompted = []         # takeovers nobody asked for (the guard covering a VM pause)
+    tk_expect = t.state()["guard"]["takeovers"]
     for i in range(a.n):
-        t.wait_until(lambda s: s["driving"] == 1 and s["guard"]["state"] == 0, 10)
-        time.sleep(0.7 + (i % 5) * 0.53)          # spread the kills over the breath cycle
-        t.post("/api/action?do=reset_stats")
-        time.sleep(0.05)
-        s0 = t.state()
+        while True:
+            t.wait_until(lambda s: s["driving"] == 1 and s["guard"]["state"] == 0, 10)
+            time.sleep(0.7 + (i % 5) * 0.53)      # spread the kills over the breath cycle
+            t.post("/api/action?do=reset_stats")
+            time.sleep(0.05)
+            s0 = t.state()
+            if s0["guard"]["takeovers"] != tk_expect:
+                unprompted.append(s0["guard"].get("why", ""))
+                tk_expect = s0["guard"]["takeovers"]
+            if s0["driving"] == 1 and s0["guard"]["state"] == 0:
+                break               # the controller is driving: kill it now
         h0 = s0["guard"]["handovers"]
         sk0 = s0["timing"]["skipped"]
         tk = t.now_ms()
@@ -45,6 +53,7 @@ def main():
         # counted by the controller, so ticks lost while no controller was running are not included
         skipped = (s2 or t.state())["timing"]["skipped"] - sk0
         gmax = (s2 or t.state())["timing"]["guard_tick_max_us"] / 1000
+        tk_expect = (s2 or t.state())["guard"]["takeovers"] if s2 else tk_expect + 1
         rows.append((i + 1, "insp" if phase else "exp", take, back, nobody, pmin, skipped, gmax))
         print(rows[-1], flush=True)
     ok = [r for r in rows if r[2] is not None and r[3] is not None]
@@ -54,7 +63,9 @@ def main():
         return f"{xs[0]:.2f} / {statistics.median(xs):.2f} / {xs[-1]:.2f}"
     summ = (f"{len(ok)}/{len(rows)} kills recovered. Takeover gap min/median/max {st([r[2] for r in ok])} ms; "
             f"hand-back gap {st([r[3] for r in ok])} ms; sampled frames with nobody driving: "
-            f"{sum(r[4] for r in rows)}; lowest airway pressure {min(r[5] for r in rows):.1f} cmH2O (PEEP 5).")
+            f"{sum(r[4] for r in rows)}; lowest airway pressure {min(r[5] for r in rows):.1f} cmH2O (PEEP 5). "
+            f"Between kills the guard also took over {len(unprompted)} time(s) on its own"
+            + (f" (reasons: {', '.join(sorted(set(unprompted)))})" if unprompted else "") + ".")
     print(summ)
     if a.out:
         with open(a.out, "w") as f:

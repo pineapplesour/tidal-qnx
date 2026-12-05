@@ -197,6 +197,19 @@ int main(int argc, char **argv)
             if (in.c.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
             tidal_reply_t r = { 0 };
             if (in.m.type == MSG_HELLO) {
+                /* Only a root process may become the supervised controller, and not while
+                 * the current one is alive: a compromised UI cannot replace ventd. */
+                struct _client_info *ci = NULL;
+                int st = ConnectClientInfoExt(info.scoid, &ci, 0) == -1 ? errno
+                         : ci->cred.euid != 0 ? EPERM
+                         : (ventd > 0 && info.pid != ventd && kill(ventd, 0) == 0) ? EBUSY : EOK;
+                ClientInfoExtFree(&ci);
+                if (st != EOK) {
+                    LOG(SLOG2_WARNING, "guard: refused hello from pid %d (%s)", info.pid, strerror(st));
+                    r.status = st;
+                    MsgReply(rcvid, EOK, &r, sizeof r);
+                    continue;
+                }
                 ventd = info.pid;              /* identity from the kernel, not from the message */
                 ventd_scoid = info.scoid;
                 hello_seen = 1;
@@ -248,6 +261,7 @@ int main(int argc, char **argv)
 
         switch (in.p.code) {
         case PULSE_HEARTBEAT:
+            if (in.p.scoid != ventd_scoid) continue;   /* only the controller's own connection counts */
             win_hb++;
             if (!hb_since || now - last_hb > HB_TIMEOUT_NS) hb_since = now;
             last_hb = now;
@@ -306,10 +320,13 @@ int main(int argc, char **argv)
             }
             atomic_store(&shm->driving, hb_ok ? OWNER_VENTD : OWNER_NONE);
             if (!hb_ok) {
-                /* Nobody is driving (only possible while disarmed): keep recording what
-                 * the patient experiences so the screen shows it. */
                 atomic_fetch_or(&shm->alarms, ALM_CONTROLLER);
                 atomic_fetch_or(&shm->alarms_latched, ALM_CONTROLLER);
+            }
+            if (!hb_ok && !armed) {
+                /* Nobody is driving (only possible while disarmed): keep recording what
+                 * the patient experiences so the screen shows it. When armed, this tick
+                 * takes over below and records its own frame. */
                 tidal_frame_t f = { .t_ns = now, .paw = x.out.paw_cmh2o, .flow = x.out.flow_lpm,
                                     .vol_ml = shm->vol_disp, .target = 0, .owner = OWNER_NONE,
                                     .alarms = atomic_load(&shm->alarms) };

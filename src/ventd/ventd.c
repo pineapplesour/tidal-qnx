@@ -343,7 +343,12 @@ static void *control_thread(void *arg)
             /* disconnect: a large flow keeps leaving the circuit for 600 ms while the
              * airway pressure cannot build (an intact circuit fills within ~0.5 s) */
             if (flow > 40.0f && paw < s.peep_cmh2o + 0.5f * s.pinsp_cmh2o) { if (++b.disc_ms > 600) b.alarms |= ALM_DISCONNECT; b.ok_ms = 0; }
-            else if (++b.ok_ms > 1000) { b.alarms &= ~ALM_DISCONNECT; b.disc_ms = 0; }
+            else { b.disc_ms = 0; if (++b.ok_ms > 1000) b.alarms &= ~ALM_DISCONNECT; }   /* 600 ms in a row */
+            /* occlusion: 0.4 s into a breath the pressure is up but almost no gas went in
+             * (an open circuit has delivered a few hundred mL by then); cleared at the end of
+             * a normal breath */
+            if (insp && !b.partial && now - bs > 400000000ull && b.vol_ml < 40.0f &&
+                paw > s.peep_cmh2o + 0.7f * s.pinsp_cmh2o) b.alarms |= ALM_OCCLUSION;
             if (paw == b.last_paw) { if (++b.stuck_n > 300) b.alarms |= ALM_SENSOR; }
             else { b.stuck_n = 0; b.alarms &= ~ALM_SENSOR; }
             b.last_paw = paw;
