@@ -14,6 +14,7 @@
 #include <sys/iomsg.h>
 
 #define TIDAL_HW_PATH       "/dev/tidal/hw"      /* resource manager published by lungsim */
+#define TIDAL_HWREGS_NAME   "/tidal_hwregs"      /* the simulated hardware's registers (tidal-plant) */
 #define TIDAL_SHM_NAME      "/tidal_state"       /* shared state + telemetry ring */
 #define TIDAL_VENT_NAME     "tidal/vent"         /* name_attach() of ventd (settings) */
 #define TIDAL_GUARD_NAME    "tidal/guard"        /* name_attach() of the safety guard */
@@ -89,6 +90,25 @@ typedef struct {             /* DCMD_TIDAL_SET_OWNER payload */
  * needs a write-mode open. */
 #define DCMD_TIDAL_REGISTER_GUARD __DION(_DCMD_MISC, 0x35)
 
+/* ---- Registers of the simulated hardware ----
+ * tidal-plant is the hardware: blower motor, sensors and the patient's lung.
+ * It is a separate process so that the driver (lungsim) can crash and be
+ * restarted while the blower and the patient carry on, as they would with a
+ * real board. Only root can map this (0600); only the driver writes commands.
+ * Like a real motor controller, the plant stops the blower if no command has
+ * been written for 100 ms (hardware watchdog). */
+typedef struct {
+    uint32_t magic;
+#define TIDAL_HWREGS_MAGIC 0x7d1a2001u
+    _Atomic uint32_t cmd_bits;       /* blower command, float bits (driver writes) */
+    _Atomic uint64_t cmd_ns;         /* time of the last command write */
+    _Atomic uint32_t pat_seq;        /* seqlock for pat (odd = being written) */
+    tidal_patient_t  pat;            /* simulated patient and circuit faults */
+    _Atomic uint32_t s_seq;          /* seqlock for the sensor block */
+    float paw, flow, pb;             /* sensors: airway pressure, flow, blower actual */
+    uint64_t t_ns;                   /* sample time */
+} tidal_hwregs_t;
+
 /* ---- Ventilator settings (pressure-controlled, assist/control) ---- */
 typedef struct {
     float pinsp_cmh2o;       /* inspiratory pressure above PEEP */
@@ -111,6 +131,7 @@ enum {
     ALM_OCCLUSION     = 1u << 4,
     ALM_SENSOR        = 1u << 5,
     ALM_CONTROLLER    = 1u << 6,   /* guard took over: controller missed deadline / died */
+    ALM_DRIVER        = 1u << 7,   /* blower driver (lungsim) died or hung; guard restarted it */
 };
 
 /* ---- Telemetry ring (written by ventd or guard at 1 kHz, read by web) ---- */
@@ -180,11 +201,25 @@ typedef struct {
     _Atomic uint64_t lat_hist[LAT_BUCKETS];
     _Atomic uint32_t storm_threads;   /* active load-generator threads */
     _Atomic uint32_t ctl_prio;        /* priority the control loop is actually running at */
-    _Atomic uint32_t want_prio;       /* requested control priority (PRIO_CONTROL or PRIO_DEGRADED) */
+    _Atomic uint32_t want_prio;       /* priority the guard last imposed (display only; ventd never reads it) */
     _Atomic uint32_t guard_armed;     /* 1 = guard supervises; 0 = demo of what happens without it */
     _Atomic uint32_t guard_state;     /* 0 monitoring, 1 backup ventilation, 2 waiting for handback */
     _Atomic uint64_t stats_reset_ns;
     _Atomic uint64_t period_ps;       /* measured timer period, picoseconds */
+    _Atomic int32_t  ctl_tid;         /* ventd's control thread id (guard demotes it from outside with SchedSet) */
+
+    /* driver (lungsim) and hardware (tidal-plant) */
+    _Atomic uint32_t driver_gen;      /* +1 each time a driver instance has published /dev/tidal/hw */
+    _Atomic uint32_t driver_restarts; /* drivers the guard started after one died or hung */
+    _Atomic uint64_t driver_lost_ns;  /* when the guard last lost the driver */
+    _Atomic uint32_t driver_down_ms;  /* how long the last driver outage lasted (guard's view) */
+    _Atomic uint32_t driver_detect_us;/* last good reply from the old driver -> declared lost */
+    char driver_why[40];              /* why the guard declared the driver lost */
+    _Atomic int32_t  plant_pid;
+    _Atomic uint32_t hw_gap_max_us;   /* longest time the blower went without a command write,
+                                       * seen by the hardware itself (since the last stats reset) */
+    _Atomic uint32_t hw_last_gap_us;  /* the last such gap longer than 3 ms */
+    _Atomic uint32_t hw_wd_trips;     /* times the 100 ms hardware watchdog stopped the blower */
 
     /* telemetry */
     _Atomic uint64_t ring_head;       /* index of next frame to write */
@@ -204,7 +239,8 @@ enum {
 enum { HELLO_OFFER = 0,             /* "use my settings" (fresh start, or a new guard) */
        HELLO_RESUME = 1 };          /* "give me yours" (respawned controller) */
 enum { LAB_KILL = 1, LAB_HANG, LAB_RESUME, LAB_RT_ON, LAB_RT_OFF,
-       LAB_GUARD_ON, LAB_GUARD_OFF, LAB_RESET_STATS, LAB_CRASH_GUARD, LAB_SET_PATIENT };
+       LAB_GUARD_ON, LAB_GUARD_OFF, LAB_RESET_STATS, LAB_CRASH_GUARD, LAB_SET_PATIENT,
+       LAB_CRASH_DRIVER, LAB_HANG_DRIVER };
 
 /* tidal-web drops root and runs as this uid: it can read the shared state and
  * talk to the guard and the driver, but it cannot write shared memory or
@@ -228,6 +264,11 @@ typedef struct {
 
 /* helpers implemented in common.c */
 tidal_shm_t *tidal_shm_map(int create);
+tidal_hwregs_t *tidal_hwregs_map(int create);
+/* devctl(DCMD_TIDAL_XFER) with a kernel timeout on the send and reply phases
+ * (TimerTimeout): a hung driver cannot block the caller. Returns errno. */
+int tidal_xfer_timed(int fd, tidal_xfer_t *x, uint64_t timeout_ns);
+int tidal_devctl_timed(int fd, int dcmd, void *data, size_t n, uint64_t timeout_ns);
 const tidal_shm_t *tidal_shm_map_ro(void);
 int  tidal_settings_valid(const tidal_settings_t *s);
 uint64_t tidal_now_ns(void);

@@ -8,14 +8,17 @@ CC       := qcc -V$(VARIANT)
 LD_BIN   := $(if $(filter x86_64,$(ARCH)),x86_64-pc-nto-qnx8.0.0-ld,aarch64-unknown-nto-qnx8.0.0-ld)
 OUT      := build/$(ARCH)
 CFLAGS   := -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Isrc/common -D_QNX_SOURCE
-LDLIBS   := -lm
+LDLIBS   := -lm -lsecpol
 
-BINS := $(OUT)/lungsim $(OUT)/ventd $(OUT)/tidal-guard $(OUT)/tidal-web $(OUT)/tidal-stat
+BINS := $(OUT)/tidal-plant $(OUT)/lungsim $(OUT)/ventd $(OUT)/tidal-guard $(OUT)/tidal-web $(OUT)/tidal-stat
 
 all: $(BINS)
 
 $(OUT)/common.o: src/common/common.c src/common/tidal.h | $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OUT)/tidal-plant: src/plant/tidal-plant.c $(OUT)/common.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(OUT)/lungsim: src/lungsim/lungsim.c $(OUT)/common.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)

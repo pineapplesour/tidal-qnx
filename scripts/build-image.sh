@@ -3,6 +3,9 @@
 # Requires QNX SDP 8.0 (QNX Everywhere licence) with com.qnx.qnx800.host.mkqnximage.
 #   source ~/qnx800/qnxsdp-env.sh
 #   scripts/build-image.sh [vm-dir]      (default: ./vm)
+# Security policy (see docs/security.md):
+#   SECPOL=develop scripts/build-image.sh vm-secpol          # record what Tidal does (secpolgenerate)
+#   SECPOL=secure POLICY=image/secpol/tidal.policy scripts/build-image.sh vm-secpol
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 VM=$(mkdir -p "${1:-$REPO/vm}" && cd "${1:-$REPO/vm}" && pwd)
@@ -16,5 +19,6 @@ for f in "$REPO"/image/snippets/*.custom; do
 done
 cd "$VM"
 mkqnximage --type=qemu --arch=x86_64 --noprompt --force --ssh-ident="$KEY.pub" \
-  --ram=512M --cpu=2 --ip=10.0.2.15 --hostname=tidal --build
+  --ram=512M --cpu=2 --ip=10.0.2.15 --hostname=tidal \
+  --secpol="${SECPOL:-no}" --policy="${POLICY:-none}" --build
 echo "image ready in $VM/output - boot it with: $REPO/scripts/run-qemu.sh $VM"

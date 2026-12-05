@@ -11,8 +11,11 @@
 #include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
+#include <sys/iomsg.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/iofunc.h>
+#include <secpol/secpol.h>
 #include "tidal.h"
 
 uint64_t tidal_now_ns(void)
@@ -83,6 +86,51 @@ tidal_shm_t *tidal_shm_map(int create)
     return s;
 }
 
+/* The simulated hardware's registers: root only. */
+tidal_hwregs_t *tidal_hwregs_map(int create)
+{
+    int fd = shm_open(TIDAL_HWREGS_NAME, create ? (O_RDWR | O_CREAT) : O_RDWR, 0600);
+    if (fd < 0) return NULL;
+    if (create && ftruncate(fd, sizeof(tidal_hwregs_t)) < 0) { close(fd); return NULL; }
+    void *p = mmap(NULL, sizeof(tidal_hwregs_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    tidal_hwregs_t *h = p;
+    if (create && h->magic != TIDAL_HWREGS_MAGIC) {
+        memset(h, 0, sizeof *h);
+        h->pat = (tidal_patient_t){ .r_cmh2o_lps = 10.0f, .c_ml_cmh2o = 40.0f, .effort_bpm = 18.0f };
+        h->magic = TIDAL_HWREGS_MAGIC;
+    }
+    return h;
+}
+
+int tidal_devctl_timed(int fd, int dcmd, void *data, size_t n, uint64_t timeout_ns)
+{
+    if (fd < 0) return EBADF;
+    /* devctl() itself may make more than one kernel call, and TimerTimeout()
+     * covers only the next one; so send the _IO_DEVCTL message ourselves:
+     * exactly one MsgSendv, with the timeout on its send and reply phases. */
+    io_devctl_t msg;
+    memset(&msg, 0, sizeof msg);
+    msg.i.type = _IO_DEVCTL;
+    msg.i.combine_len = sizeof msg.i;
+    msg.i.dcmd = dcmd;
+    msg.i.nbytes = n;
+    iov_t siov[2], riov[2];
+    SETIOV(&siov[0], &msg.i, sizeof msg.i);
+    SETIOV(&siov[1], data, n);
+    SETIOV(&riov[0], &msg.o, sizeof msg.o);
+    SETIOV(&riov[1], data, n);
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &timeout_ns, NULL);
+    if (MsgSendv(fd, siov, 2, riov, 2) == -1) return errno;
+    return EOK;
+}
+
+int tidal_xfer_timed(int fd, tidal_xfer_t *x, uint64_t timeout_ns)
+{
+    return tidal_devctl_timed(fd, DCMD_TIDAL_XFER, x, sizeof *x, timeout_ns);
+}
+
 /* Read-only view for the dashboard: opened O_RDONLY and mapped PROT_READ, so
  * even before it drops root the web server holds no writable mapping. */
 const tidal_shm_t *tidal_shm_map_ro(void)
@@ -109,7 +157,7 @@ void tidal_push_frame(tidal_shm_t *s, const tidal_frame_t *f)
 
 static const char *ename(int e)
 {
-    return e == EOK ? "EOK" : e == EPERM ? "EPERM" : e == EBUSY ? "EBUSY" : e == EACCES ? "EACCES" : e == ENOENT ? "ENOENT" : strerror(e);
+    return e == EOK ? "EOK" : e == EPERM ? "EPERM" : e == EBUSY ? "EBUSY" : e == EACCES ? "EACCES" : e == ENOENT ? "ENOENT" : e == EEXIST ? "EEXIST" : strerror(e);
 }
 
 /*
@@ -174,15 +222,32 @@ int tidal_rogue_probe(const tidal_shm_t *s, int fd, int hb_ms, char *out, size_t
         atomic_store(&w->ventd_pid, v);
         munmap(w, sizeof *w);
     }
+    /* 4. publish the driver's path or the guard's name ourselves, to pose as
+     *    them to everyone who opens them next (detached again at once). Plain
+     *    root may do this; under the security policy only the driver's type
+     *    may attach /dev/tidal/hw and only the guard's type the guard name. */
+    int r_attach_hw = EOK, r_attach_guard = EOK;
+    {
+        dispatch_t *dpp = dispatch_create();
+        resmgr_connect_funcs_t cf; resmgr_io_funcs_t io; iofunc_attr_t at;
+        iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &cf, _RESMGR_IO_NFUNCS, &io);
+        iofunc_attr_init(&at, S_IFCHR | 0666, NULL, NULL);
+        int id = dpp ? resmgr_attach(dpp, NULL, TIDAL_HW_PATH, _FTYPE_ANY, _RESMGR_FLAG_BEFORE, &cf, &io, &at) : -1;
+        if (id == -1) r_attach_hw = errno; else resmgr_detach(dpp, id, _RESMGR_DETACH_ALL);
+        if (dpp) dispatch_destroy(dpp);
+        name_attach_t *na = name_attach(NULL, TIDAL_GUARD_NAME, 0);
+        if (!na) r_attach_guard = errno; else name_detach(na, 0);
+    }
     int root = geteuid() == 0;
     int hello_blocked = r_hello == EPERM || r_hello == EBUSY || r_hello == ENOENT;
     int blocked = r_owner == EPERM && (r_reg == EBUSY || r_reg == EPERM) && xfer_blocked && hello_blocked &&
-                  (root || (shm_err != EOK && sig_err != EOK));
+                  (root || (shm_err != EOK && sig_err != EOK && r_attach_hw != EOK && r_attach_guard != EOK));
     snprintf(out, n, "{\"ok\":true,\"blocked\":%s,\"uid\":%d,\"shm_write\":\"%s\",\"signal_ventd\":\"%s\","
              "\"set_owner\":\"%s\",\"register_guard\":\"%s\",\"blower_cmd_rejected\":%s,"
-             "\"guard_hello\":\"%s\",\"fake_heartbeats\":%d,\"guard_took_over_after_ms\":%d}",
+             "\"guard_hello\":\"%s\",\"fake_heartbeats\":%d,\"guard_took_over_after_ms\":%d,"
+             "\"attach_driver_path\":\"%s\",\"attach_guard_name\":\"%s\",\"type\":%u}",
              blocked ? "true" : "false", (int)geteuid(), w ? "forged" : ename(shm_err), ename(sig_err),
              ename(r_owner), ename(r_reg), xfer_blocked ? "true" : "false",
-             ename(r_hello), gc >= 0 ? hb_ms : 0, took_ms);
+             ename(r_hello), gc >= 0 ? hb_ms : 0, took_ms, ename(r_attach_hw), ename(r_attach_guard), secpol_type_id());
     return blocked;
 }

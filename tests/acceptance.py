@@ -12,7 +12,7 @@ import argparse, json, math, os, sys, threading, time, urllib.request
 from datetime import datetime, timezone
 
 ALM = {1: "HIGH_PRESSURE", 2: "LOW_VT", 4: "APNEA", 8: "DISCONNECT", 16: "OCCLUSION",
-       32: "SENSOR", 64: "CONTROLLER"}
+       32: "SENSOR", 64: "CONTROLLER", 128: "DRIVER"}
 
 
 class Target:
@@ -251,7 +251,7 @@ def run(t):
     check("A starved controller is detected and covered by the guard",
           degraded[0] < 0.5 * storm[0] and taken is not None and "too slow" in s["guard"]["why"]
           and guard_share > 0.95 and abs(s["breath"]["vt"] - vt_model) / vt_model < 0.10 and back is not None,
-          f"loop demoted to the storm's priority runs at {degraded[0]:.0f} Hz; guard took over "
+          f"the guard demoted ventd's control thread from outside (SchedSet, ventd not involved) to the storm's priority; it runs at {degraded[0]:.0f} Hz; guard took over "
           f"{(t_taken - t_demote) / 1000:.1f} s later (\"{s['guard']['why']}\"; blower without a command for {gap_starved:.2f} ms at the takeover, the starved loop's last cycle included), drove {guard_share * 100:.0f}% of "
           f"the next 10 s, VTe {s['breath']['vt']:.0f} mL; control handed back after priority restored: "
           f"{back is not None}")
@@ -362,6 +362,34 @@ def run(t):
           f"heartbeats only from ventd's own connection and took over {took} ms into the fake stream; "
           f"frozen controller replaced: {s2 is not None}")
 
+    # ---------------------------------------------------------------- 17, 18
+    for what, name in (("crash_driver", "The blower driver is killed mid-inspiration: the guard restarts it"),
+                       ("hang_driver", "The blower driver freezes mid-inspiration: the guard ends it and restarts it")):
+        baseline(t)
+        s0 = t.state()
+        t.wait_until(lambda s: s["breath"]["phase"] == 1, 5)
+        time.sleep(0.3)
+        t.post("/api/action?do=reset_stats")      # hw gap_max_us now covers only this fault
+        t0 = t.now_ms()
+        t.post(f"/api/action?do={what}")
+        back = t.wait_until(lambda s: s["driver"]["restarts"] > s0["driver"]["restarts"] and s["driving"] == 1
+                            and s["driver"]["gen"] > s0["driver"]["gen"], 8)
+        time.sleep(6)                     # one full breath after the hand-back
+        s = t.state()
+        w = t.window(t0 - 200, t0 + 3000)
+        ref = t.window(t0 - 8000, t0 - 300)
+        pmin, pmin_ref = min(f[1] for f in w), min((f[1] for f in ref), default=0)
+        gap = s["hw"]["gap_max_us"] / 1000
+        ok = back is not None and s["hw"]["wd_trips"] == s0["hw"]["wd_trips"] and gap < 100 and \
+            pmin >= pmin_ref - 0.5 and abs(s["breath"]["vt"] - vt_model) / vt_model < 0.10 and \
+            s["patient"]["c"] > 0 and s["latched"] & 128 and s["driver"]["why"].startswith("driver " + ("died" if what == "crash_driver" else "hung"))
+        check(name, ok,
+              f"guard: \"{s['driver']['why']}\", declared {s['driver']['detect_us'] / 1000:.1f} ms after the driver's last reply; new driver running and guard driving {s['driver']['down_ms']} ms after that; "
+              f"longest time the hardware saw no blower command: {gap:.1f} ms (its 100 ms watchdog never tripped: "
+              f"{s['hw']['wd_trips'] == s0['hw']['wd_trips']}); lowest pressure {pmin:.1f} cmH2O (before {pmin_ref:.1f}); "
+              f"ventd reopened the new driver and drives again: {back is not None}; next breath VTe {s['breath']['vt']:.0f} mL; "
+              f"DRIVER alarm latched: {bool(s['latched'] & 128)}; tidal-web (no root) reopened the new driver read-only: {s['patient']['c'] > 0}")
+
     baseline(t)
     return res
 
@@ -370,6 +398,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--report")
+    ap.add_argument("--note", default="", help="added to the Target line of the report, e.g. the security policy in force")
     a = ap.parse_args()
     t = Target(a.url)
     time.sleep(2)
@@ -383,7 +412,7 @@ def main():
             f.write("# Tidal acceptance test report\n\n")
             f.write(f"- Run: {started.strftime('%Y-%m-%d %H:%M UTC')} by `tests/acceptance.py`\n")
             f.write(f"- Target: QNX OS 8.0 x86_64 in QEMU/KVM, 2 vCPU, 512 MB "
-                    f"(measured timer period {s['timing']['period_us']:.3f} us)\n")
+                    f"(measured timer period {s['timing']['period_us']:.3f} us){'; ' + a.note if a.note else ''}\n")
             f.write(f"- Result: **{passed}/{len(res)} passed**\n")
             try:
                 la = open("/proc/loadavg").read().split()[0]

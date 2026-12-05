@@ -32,6 +32,7 @@
  */
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -44,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/slog2.h>
+#include <secpol/secpol.h>
 #include "tidal.h"
 #include "breath.h"
 
@@ -60,6 +62,7 @@ extern char **environ;
 static tidal_shm_t *shm;
 static int hw_fd = -1;
 static const char *ventd_path = "/data/tidal/bin/ventd";
+static const char *driver_path;          /* -d: restart the driver from here if it dies or hangs */
 static int lab_enabled;
 static tidal_settings_t gset;            /* the guard's own validated settings */
 static slog2_buffer_t slog;
@@ -67,10 +70,23 @@ static slog2_buffer_t slog;
 
 enum { ST_MONITOR = 0, ST_BACKUP = 1, ST_HANDBACK = 2 };
 
+static _Atomic uint64_t xfer_since;      /* start of the driver call in progress, 0 = none */
+#define DRV_TIMEOUT_NS (2ull * 1000000ull)
+
+/* Every call into the driver: kernel timeout on the send phase, and watched
+ * by the driver-watch thread for the reply phase (see drv_watch). */
+static int gcall(int dcmd, void *data, size_t n)
+{
+    atomic_store(&xfer_since, tidal_now_ns());
+    int r = tidal_devctl_timed(hw_fd, dcmd, data, n, DRV_TIMEOUT_NS);
+    atomic_store(&xfer_since, 0);
+    return r;
+}
+
 static int set_owner(uint32_t o, pid_t ventd_pid)
 {
     tidal_owner_t req = { .owner = o, .ventd_pid = ventd_pid };
-    int r = devctl(hw_fd, DCMD_TIDAL_SET_OWNER, &req, sizeof req, NULL);
+    int r = gcall(DCMD_TIDAL_SET_OWNER, &req, sizeof req);
     if (r != EOK) LOG(SLOG2_ERROR, "guard: set_owner(%u) failed: %s", o, strerror(r));
     return r;
 }
@@ -81,6 +97,9 @@ static pid_t spawn_ventd(int resume)
     pid_t pid;
     posix_spawnattr_t at;
     posix_spawnattr_init(&at);
+    /* Under a security policy the controller gets its own type (derive_type
+     * tidal_guard_t ventd tidal_ventd_t), not the guard's; without one this does nothing. */
+    secpol_posix_spawnattr_settypeid(NULL, &at, "ventd", 0);
     int r = posix_spawn(&pid, ventd_path, NULL, &at, args, environ);
     posix_spawnattr_destroy(&at);
     if (r != 0) {
@@ -120,17 +139,159 @@ static void takeover(uint64_t now, const char *why)
              (unsigned long long)((tidal_now_ns() - now) / 1000));
 }
 
+/* ---------------- driver supervision ----------------
+ * Every devctl to the driver carries a kernel timeout (TimerTimeout), so a
+ * driver that hangs cannot stall the guard. A driver that fails (EBADF/ESRCH
+ * after it died) or times out DRV_HUNG_N times in a row is declared lost:
+ * killed if still there, restarted, and re-registered with. The hardware
+ * keeps the blower at its last command for up to 100 ms meanwhile. */
+#define DRV_HUNG_N     5
+static int drv_down, drv_timeouts, drv_spawn_pending;
+static pid_t drv_pid = -1;
+static uint32_t drv_gen_lost;
+static uint64_t drv_down_since, drv_last_ok;
+
+/* A driver that received our message and then stopped never replies, and
+ * resource-manager channels let the server delay the unblock, so the timeout
+ * alone cannot free a REPLY-blocked caller. A small watchdog thread watches
+ * every driver call; if one has been in progress for DRV_HANG_NS, it ends the
+ * driver, which fails the call (and everyone else's) at once. */
+#define DRV_HANG_NS (10ull * 1000000ull)
+static _Atomic pid_t drv_pid_a = -1;     /* driver pid, for the watchdog thread */
+static _Atomic int drv_killed_hung;
+
+static void *drv_watch(void *arg)
+{
+    (void)arg;
+    pthread_setname_np(0, "driver-watch");
+    tidal_set_fifo(PRIO_GUARD + 1);
+    uint64_t prev = tidal_now_ns();
+    for (;;) {
+        struct timespec ts = { 0, 1000000 };
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+        uint64_t now = tidal_now_ns(), since = atomic_load(&xfer_since);
+        int paused = now - prev > 5000000ull;  /* we overslept too: the VM was paused, judge nothing */
+        prev = now;
+        if (paused || !since || now < since || now - since < DRV_HANG_NS) continue;
+        pid_t d = atomic_load(&drv_pid_a);
+        if (d > 0 && kill(d, SIGKILL) == 0) {
+            atomic_store(&drv_killed_hung, 1);
+            atomic_store(&xfer_since, 0);
+        }
+    }
+    return NULL;
+}
+
+static int gxfer(tidal_xfer_t *x)
+{
+    int r = gcall(DCMD_TIDAL_XFER, x, sizeof *x);
+    if (r == EOK) { drv_timeouts = 0; drv_last_ok = tidal_now_ns(); return EOK; }
+    if (r == ETIMEDOUT && ++drv_timeouts < DRV_HUNG_N) return r;   /* one slow reply is not a hang */
+    if (r == ETIMEDOUT || atomic_exchange(&drv_killed_hung, 0)) return EDEADLK;
+    return r;
+}
+
+static void drv_spawn(void)
+{
+    if (!driver_path) return;
+    if (drv_pid > 0 && kill(drv_pid, 0) == 0) { drv_spawn_pending = 1; return; }   /* old one not reaped yet */
+    char *args[] = { (char *)driver_path, NULL };
+    pid_t pid;
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    secpol_posix_spawnattr_settypeid(NULL, &at, "driver", 0);   /* -> tidal_driver_t under a policy */
+    int r = posix_spawn(&pid, driver_path, NULL, &at, args, environ);
+    posix_spawnattr_destroy(&at);
+    if (r != 0) { LOG(SLOG2_ERROR, "guard: spawn %s failed: %s", driver_path, strerror(r)); drv_spawn_pending = 1; return; }
+    drv_pid = pid;
+    drv_spawn_pending = 0;
+    atomic_fetch_add(&shm->driver_restarts, 1);
+    LOG(SLOG2_WARNING, "guard: started a new driver, pid %d", pid);
+}
+
+static void drv_lost(uint64_t now, int err)
+{
+    drv_down = 1;
+    drv_down_since = now;
+    drv_timeouts = 0;
+    drv_gen_lost = atomic_load(&shm->driver_gen);
+    if (drv_pid <= 0) drv_pid = atomic_load(&shm->lungsim_pid);
+    /* end a hung driver before closing our file: close() is a message to the
+     * driver too, and a stopped driver would never answer it */
+    if (err == EDEADLK && drv_pid > 0) kill(drv_pid, SIGKILL);
+    atomic_store(&drv_pid_a, -1);
+    const char *why = err == EDEADLK ? "driver hung" : "driver died";
+    if (err == EDEADLK) snprintf(shm->driver_why, sizeof shm->driver_why, "driver hung: no reply in 10 ms");
+    else snprintf(shm->driver_why, sizeof shm->driver_why, "driver died (%s)", strerror(err));
+    snprintf(shm->takeover_why, sizeof shm->takeover_why, "%s", why);
+    atomic_store(&shm->driver_lost_ns, now);
+    atomic_store(&shm->driver_detect_us, drv_last_ok ? (uint32_t)((tidal_now_ns() - drv_last_ok) / 1000) : 0);
+    atomic_fetch_add(&shm->takeovers, 1);
+    atomic_store(&shm->last_takeover_ns, now);
+    atomic_fetch_or(&shm->alarms, ALM_DRIVER | ALM_CONTROLLER);
+    atomic_fetch_or(&shm->alarms_latched, ALM_DRIVER | ALM_CONTROLLER);
+    atomic_store(&shm->driving, OWNER_NONE);
+    drv_spawn();
+    LOG(SLOG2_ERROR, "guard: DRIVER LOST (%s, pid %d), %llu us after its last reply", shm->driver_why, drv_pid,
+        (unsigned long long)(drv_last_ok ? (now - drv_last_ok) / 1000 : 0));
+    if (hw_fd >= 0) { close(hw_fd); hw_fd = -1; }
+}
+
+/* Called every tick while the driver is down; returns 1 once the guard owns the blower again. */
+static int drv_recover(uint64_t now)
+{
+    if (drv_spawn_pending) drv_spawn();
+    if (atomic_load(&shm->driver_gen) == drv_gen_lost) return 0;       /* no new driver published yet */
+    if (hw_fd < 0) hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC);
+    if (hw_fd < 0) return 0;
+    int r = gcall(DCMD_TIDAL_REGISTER_GUARD, NULL, 0);
+    if (r != EOK) { LOG(SLOG2_ERROR, "guard: could not register with the new driver: %s", strerror(r)); return 0; }
+    if (set_owner(OWNER_GUARD, 0) != EOK) return 0;
+    drv_pid = atomic_load(&shm->lungsim_pid);
+    atomic_store(&drv_pid_a, drv_pid);
+    drv_down = 0;
+    atomic_store(&shm->driver_down_ms, (uint32_t)((now - drv_down_since) / 1000000));
+    atomic_fetch_and(&shm->alarms, ~ALM_DRIVER);
+    snprintf(pending_log, sizeof pending_log, "guard: new driver pid %d registered, guard drives %llu us after losing the old one",
+             drv_pid, (unsigned long long)((now - drv_down_since) / 1000));
+    return 1;
+}
+
+/* Fault lab: change the controller's priority from outside, as a misconfigured
+ * launcher or a privileged rogue process could. ventd does not cooperate: the
+ * kernel moves its control thread (SchedSet on another process's thread). The
+ * thread id comes from shared memory, so it is checked first: it must be a
+ * thread of the controller the kernel told us about, currently at one of the
+ * two control priorities. */
+static int set_ctl_prio(pid_t ventd, int policy, int prio)
+{
+    if (ventd <= 0) return ESRCH;
+    int tid = (int)atomic_load(&shm->ctl_tid);
+    struct sched_param cur;
+    int pol = SchedGet(ventd, tid, &cur);
+    if (pol == -1) return errno;
+    if (cur.sched_priority != PRIO_CONTROL && cur.sched_priority != PRIO_DEGRADED) return EINVAL;
+    struct sched_param sp = { .sched_priority = prio };
+    if (SchedSet(ventd, tid, policy, &sp) == -1) return errno;
+    atomic_store(&shm->want_prio, (uint32_t)prio);
+    LOG(SLOG2_WARNING, "guard: fault lab set ventd pid %d tid %d to %s %d (SchedSet)", ventd, tid,
+        policy == SCHED_FIFO ? "SCHED_FIFO" : "SCHED_RR", prio);
+    return EOK;
+}
+
 int main(int argc, char **argv)
 {
     int opt, spawn_first = 0, restarted = 0;
-    while ((opt = getopt(argc, argv, "sLp:")) != -1) {
+    while ((opt = getopt(argc, argv, "sLp:d:")) != -1) {
         if (opt == 's') spawn_first = 1;
         if (opt == 'L') lab_enabled = 1;
         if (opt == 'p') ventd_path = optarg;
+        if (opt == 'd') driver_path = optarg;
     }
     slog2_buffer_set_config_t cfg = { .buffer_set_name = "tidal-guard", .num_buffers = 1,
         .verbosity_level = SLOG2_INFO, .buffer_config = { { .buffer_name = "guard", .num_pages = 4 } } };
     slog2_register(&cfg, &slog, 0);
+    signal(SIGCHLD, SIG_IGN);              /* children we start (ventd, the driver) are reaped by the kernel */
 
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
     for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
@@ -167,6 +328,9 @@ int main(int argc, char **argv)
         devctl(hw_fd, DCMD_TIDAL_XFER, &x0, sizeof x0, NULL);
         if (x0.out.owner == OWNER_VENTD) restarted = 1;
     }
+    drv_pid = atomic_load(&shm->lungsim_pid);
+    atomic_store(&drv_pid_a, drv_pid);
+    { pthread_t wt; pthread_create(&wt, NULL, drv_watch, NULL); }
     int state = restarted ? ST_MONITOR : ST_BACKUP;
     if (!restarted) set_owner(OWNER_GUARD, 0);      /* hold the blower until a controller says hello */
     else spawn_first = 0;
@@ -227,8 +391,8 @@ int main(int argc, char **argv)
                 case LAB_KILL:   r.status = ventd > 0 && kill(ventd, SIGKILL) == 0 ? EOK : ESRCH; break;
                 case LAB_HANG:   r.status = ventd > 0 && kill(ventd, SIGSTOP) == 0 ? EOK : ESRCH; break;
                 case LAB_RESUME: r.status = ventd > 0 && kill(ventd, SIGCONT) == 0 ? EOK : ESRCH; break;
-                case LAB_RT_ON:  atomic_store(&shm->want_prio, PRIO_CONTROL); break;
-                case LAB_RT_OFF: atomic_store(&shm->want_prio, PRIO_DEGRADED); break;
+                case LAB_RT_ON:  r.status = set_ctl_prio(ventd, SCHED_FIFO, PRIO_CONTROL); break;
+                case LAB_RT_OFF: r.status = set_ctl_prio(ventd, SCHED_RR, PRIO_DEGRADED); break;
                 case LAB_GUARD_ON:  armed = 1; atomic_store(&shm->guard_armed, 1); break;
                 case LAB_GUARD_OFF: armed = 0; atomic_store(&shm->guard_armed, 0); break;
                 case LAB_RESET_STATS:
@@ -238,10 +402,16 @@ int main(int argc, char **argv)
                     atomic_store(&shm->deadline_miss, 0);
                     atomic_store(&shm->skipped, 0);
                     atomic_store(&shm->guard_tick_max_us, 0);
+                    atomic_store(&shm->hw_gap_max_us, 0);
                     atomic_store(&shm->stats_reset_ns, tidal_now_ns());
                     break;
+                case LAB_CRASH_DRIVER: case LAB_HANG_DRIVER: {
+                    pid_t d = drv_pid > 0 ? drv_pid : atomic_load(&shm->lungsim_pid);
+                    r.status = d > 0 && kill(d, in.m.subtype == LAB_CRASH_DRIVER ? SIGKILL : SIGSTOP) == 0 ? EOK : ESRCH;
+                    break;
+                }
                 case LAB_SET_PATIENT:
-                    r.status = devctl(hw_fd, DCMD_TIDAL_SET_PATIENT, &in.m.patient, sizeof in.m.patient, NULL);
+                    r.status = gcall(DCMD_TIDAL_SET_PATIENT, &in.m.patient, sizeof in.m.patient);
                     break;
                 case LAB_CRASH_GUARD:
                     LOG(SLOG2_WARNING, "guard: fault lab asked the guard to crash itself");
@@ -310,8 +480,17 @@ int main(int argc, char **argv)
         }
         int too_slow = slow_wins >= RATE_SLOW_WINS;
 
+        if (drv_down) {                        /* no driver: nobody can command the blower */
+            if (!drv_recover(now)) continue;
+            state = ST_BACKUP;                 /* drive first, hand back once ventd is steady */
+            backup_since = now;
+            integ = sane_integ(); u_prev = sane_cmd(&gset);
+        }
+
         if (state == ST_MONITOR) {
-            devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);   /* read-only sample */
+            int dr = gxfer(&x);                /* read-only sample, also a driver liveness check */
+            if (dr == ETIMEDOUT) continue;
+            if (dr != EOK) { drv_lost(now, dr); continue; }
             if (x.out.paw_cmh2o > s.alarm_ppeak + OVERPRESSURE_MARGIN) over_ms++; else over_ms = 0;
             if (grace_until) {                 /* restarted guard waiting for the controller's hello */
                 atomic_store(&shm->driving, x.out.owner);
@@ -368,7 +547,11 @@ int main(int argc, char **argv)
         x.cmd.owner = OWNER_GUARD;
         x.cmd.seq = ++seq;
         x.cmd.blower_cmh2o = u_prev;
-        devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);
+        {
+            int dr = gxfer(&x);
+            if (dr == ETIMEDOUT) continue;
+            if (dr != EOK) { drv_lost(now, dr); continue; }
+        }
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
         shm->vol_disp += flow / 60.0f * dt * 1000.0f;
         if (shm->vol_disp < 0) shm->vol_disp = 0;

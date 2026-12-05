@@ -36,6 +36,7 @@
 
 static tidal_shm_t *shm;
 static int hw_fd = -1;
+static uint32_t hw_gen;              /* driver generation hw_fd belongs to */
 static _Atomic int guard_coid = -1;
 static int resume_mode;
 static slog2_buffer_t slog;
@@ -191,9 +192,10 @@ static void *control_thread(void *arg)
     uint32_t cur_prio = PRIO_CONTROL;
     tidal_set_fifo(cur_prio);
     atomic_store(&shm->ctl_prio, cur_prio);
+    atomic_store(&shm->ctl_tid, (int32_t)pthread_self());   /* QNX: pthread_t is the kernel thread id */
 
-    /* Fixed-priority channel: receiving the timer pulse must not change our priority;
-     * we decide it ourselves (see the degraded-priority demo). */
+    /* Fixed-priority channel: receiving the timer pulse must not change our priority
+     * (only the guard's SchedSet() does, in the degraded-priority demo). */
     int chid = ChannelCreate(_NTO_CHF_PRIVATE | _NTO_CHF_FIXED_PRIORITY);
     int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
     struct sigevent ev;
@@ -276,13 +278,17 @@ static void *control_thread(void *arg)
             if (lat > atomic_load(&shm->lat_max_ns)) atomic_store(&shm->lat_max_ns, (uint32_t)lat);
         }
 
-        /* ---- priority requested by the operator (demo of a non-RT configuration) ---- */
-        uint32_t want = atomic_load(&shm->want_prio);
-        if (want != cur_prio) {
-            struct sched_param sp = { .sched_priority = (int)want };
-            pthread_setschedparam(pthread_self(), want == PRIO_CONTROL ? SCHED_FIFO : SCHED_RR, &sp);
-            cur_prio = want;
-            atomic_store(&shm->ctl_prio, cur_prio);
+        /* ---- priority: imposed from outside ----
+         * ventd never changes its own priority. In the fault lab the guard
+         * demotes this thread with SchedSet() (see tidal-guard.c), the way a
+         * misconfiguration or a rogue process with privilege would; we only
+         * report what the kernel says we run at. */
+        if ((ncyc & 15) == 0) {
+            int pol; struct sched_param sp;
+            if (pthread_getschedparam(pthread_self(), &pol, &sp) == EOK && (uint32_t)sp.sched_priority != cur_prio) {
+                cur_prio = (uint32_t)sp.sched_priority;
+                atomic_store(&shm->ctl_prio, cur_prio);
+            }
         }
 
         if (atomic_load_explicit(&cur_gen, memory_order_relaxed) != s_gen) {
@@ -295,7 +301,25 @@ static void *control_thread(void *arg)
         x.cmd.seq = ++seq;
         x.cmd.blower_cmh2o = u;
         x.cmd.exhale_open = 0;
-        if (devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL) != EOK) continue;
+        /* the driver may die or hang: never block on it for more than 2 ms; if it
+         * died, stop driving and reopen once the guard has started a new one */
+        if (hw_fd < 0 && atomic_load(&shm->driver_gen) != hw_gen) {
+            uint32_t g = atomic_load(&shm->driver_gen);
+            if ((hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC)) >= 0) {
+                hw_gen = g;
+                LOG(SLOG2_INFO, "ventd: reopened the driver (generation %u)", g);
+            }
+        }
+        int xr = tidal_xfer_timed(hw_fd, &x, 2000000ull);
+        if (xr != EOK) {
+            if (xr != ETIMEDOUT && hw_fd >= 0) {
+                LOG(SLOG2_WARNING, "ventd: driver gone (%s), waiting for a new one", strerror(xr));
+                close(hw_fd);
+                hw_fd = -1;
+            }
+            was_mine = 0;
+            goto beat;                  /* still alive: keep the heartbeat going */
+        }
         int mine = (x.out.owner == OWNER_VENTD);
         if (mine && !was_mine) b.partial = 1;     /* ownership arrived mid-breath */
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
@@ -370,6 +394,7 @@ static void *control_thread(void *arg)
         }
         was_mine = mine;
 
+    beat:
         {
             int gc = atomic_load(&guard_coid);
             if (gc >= 0 && MsgSendPulse(gc, PRIO_GUARD, PULSE_HEARTBEAT, (int)(seq & 0x7fffffff)) < 0 &&
@@ -395,7 +420,11 @@ int main(int argc, char **argv)
     slog2_register(&cfg, &slog, 0);
 
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map(0); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC); if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && shm && hw_fd < 0; i++) {
+        hw_gen = atomic_load(&shm->driver_gen);
+        hw_fd = open(TIDAL_HW_PATH, O_RDWR | O_CLOEXEC);
+        if (hw_fd < 0) usleep(50000);
+    }
     if (!shm || hw_fd < 0) {
         fprintf(stderr, "ventd: lungsim not running (%s)\n", strerror(errno));
         return 1;

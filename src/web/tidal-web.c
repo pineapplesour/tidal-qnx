@@ -63,9 +63,27 @@ static _Atomic uint32_t storm_threads;
 static int guard_coid = -1;
 static const char *bind_addr = "0.0.0.0";
 static int hw_fd = -1;
+static _Atomic uint32_t hw_gen;           /* driver generation hw_fd was opened on */
 static int vent_coid = -1;
 static client_t cl[MAX_CLIENTS];
 static int port = 8080;
+
+/* The driver may be restarted by the guard: reopen (read only) once a new
+ * one has published itself, and never wait on it for long. */
+static int hw(void)
+{
+    uint32_t g = atomic_load(&shm->driver_gen);
+    if (g != atomic_load(&hw_gen)) {
+        int nfd = open(TIDAL_HW_PATH, O_RDONLY | O_CLOEXEC);
+        if (nfd >= 0) { int old = hw_fd; hw_fd = nfd; atomic_store(&hw_gen, g); if (old >= 0) close(old); }
+    }
+    return hw_fd;
+}
+
+static int get_patient(tidal_patient_t *p)
+{
+    return tidal_devctl_timed(hw(), DCMD_TIDAL_GET_PATIENT, p, sizeof *p, 20000000ull);
+}
 
 /* ---------------- load generator ---------------- */
 static _Atomic int storm_on;
@@ -94,7 +112,8 @@ static void *storm_ipc(void *arg)
     pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
     tidal_patient_t p;
     while (atomic_load(&storm_on)) {
-        devctl(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);   /* flood the driver */
+        if (tidal_devctl_timed(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, 20000000ull) != EOK)   /* flood the driver */
+            usleep(1000);
     }
     atomic_fetch_sub(&storm_threads, 1);
     return NULL;
@@ -182,13 +201,19 @@ static int status_json(char *b, size_t n)
 {
     tidal_settings_t s = shm->settings;
     tidal_patient_t p = { 0 };
-    devctl(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);
+    get_patient(&p);
     uint64_t now = tidal_now_ns();
     char why[48];                  /* copy, keep only plain printable characters for JSON */
     for (size_t k = 0; k < sizeof why; k++) {
         char c = shm->takeover_why[k];
         why[k] = (c == 0 || k == sizeof why - 1) ? 0 : (c < 32 || c > 126 || c == '"' || c == '\\') ? ' ' : c;
         if (!why[k]) break;
+    }
+    char dwhy[40];
+    for (size_t k = 0; k < sizeof dwhy; k++) {
+        char c = shm->driver_why[k];
+        dwhy[k] = (c == 0 || k == sizeof dwhy - 1) ? 0 : (c < 32 || c > 126 || c == '"' || c == '\\') ? ' ' : c;
+        if (!dwhy[k]) break;
     }
     int o = snprintf(b, n,
         "{\"now_ms\":%llu,\"settings\":{\"pinsp\":%.1f,\"peep\":%.1f,\"rate\":%.1f,\"ti\":%.2f,\"trig\":%.1f,"
@@ -197,7 +222,9 @@ static int status_json(char *b, size_t n)
         "\"breath\":{\"vt\":%.0f,\"vti\":%.0f,\"ppeak\":%.1f,\"peep\":%.1f,\"rr\":%.1f,\"count\":%u,\"trig\":%u,\"phase\":%u},"
         "\"alarms\":%u,\"latched\":%u,\"owner\":%u,\"driving\":%u,\"guard\":{\"armed\":%u,\"state\":%u,"
         "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"handovers\":%u,\"why\":\"%s\",\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
-        "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d},"
+        "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d,\"plant\":%d},"
+        "\"driver\":{\"gen\":%u,\"restarts\":%u,\"down_ms\":%u,\"detect_us\":%u,\"why\":\"%s\",\"since_lost_ms\":%lld},"
+        "\"hw\":{\"gap_max_us\":%u,\"last_gap_us\":%u,\"wd_trips\":%u},"
         "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"guard_tick_max_us\":%u,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
         "\"ctl_prio\":%u,\"storm\":%u,\"hist\":[",
         (unsigned long long)(now / 1000000ull),
@@ -211,7 +238,10 @@ static int status_json(char *b, size_t n)
         atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us), atomic_load(&shm->handovers), why,
         atomic_load(&shm->last_takeover_ns) ? (long long)((now - atomic_load(&shm->last_takeover_ns)) / 1000000) : -1LL,
         atomic_load(&shm->last_handback_ns) ? (long long)((now - atomic_load(&shm->last_handback_ns)) / 1000000) : -1LL,
-        atomic_load(&shm->ventd_pid), atomic_load(&shm->guard_pid), atomic_load(&shm->lungsim_pid),
+        atomic_load(&shm->ventd_pid), atomic_load(&shm->guard_pid), atomic_load(&shm->lungsim_pid), atomic_load(&shm->plant_pid),
+        atomic_load(&shm->driver_gen), atomic_load(&shm->driver_restarts), atomic_load(&shm->driver_down_ms), atomic_load(&shm->driver_detect_us), dwhy,
+        atomic_load(&shm->driver_lost_ns) ? (long long)((now - atomic_load(&shm->driver_lost_ns)) / 1000000) : -1LL,
+        atomic_load(&shm->hw_gap_max_us), atomic_load(&shm->hw_last_gap_us), atomic_load(&shm->hw_wd_trips),
         (unsigned long long)atomic_load(&shm->cycles), (unsigned long long)atomic_load(&shm->deadline_miss),
         (unsigned long long)atomic_load(&shm->skipped), atomic_load(&shm->guard_tick_max_us), atomic_load(&shm->period_ps) / 1e6,
         atomic_load(&shm->lat_max_ns) / 1000.0, atomic_load(&shm->exec_max_ns) / 1000.0,
@@ -288,7 +318,7 @@ static void handle_settings(int fd, const char *q)
 static void handle_patient(int fd, const char *q)
 {
     tidal_patient_t p;
-    devctl(hw_fd, DCMD_TIDAL_GET_PATIENT, &p, sizeof p, NULL);
+    if (get_patient(&p) != EOK) { const char *e = "{\"ok\":false,\"error\":\"driver not answering\"}"; reply(fd, "503 Service Unavailable", "application/json", e, strlen(e)); return; }
     qfloat(q, "r", &p.r_cmh2o_lps);
     qfloat(q, "c", &p.c_ml_cmh2o);
     qfloat(q, "effort", &p.effort_cmh2o);
@@ -311,7 +341,8 @@ static void handle_action(int fd, const char *q)
     static const struct { const char *name; int what; } labs[] = {
         { "kill", LAB_KILL }, { "hang", LAB_HANG }, { "resume", LAB_RESUME },
         { "rt_on", LAB_RT_ON }, { "rt_off", LAB_RT_OFF }, { "guard_on", LAB_GUARD_ON },
-        { "guard_off", LAB_GUARD_OFF }, { "reset_stats", LAB_RESET_STATS }, { "crash_guard", LAB_CRASH_GUARD } };
+        { "guard_off", LAB_GUARD_OFF }, { "reset_stats", LAB_RESET_STATS }, { "crash_guard", LAB_CRASH_GUARD },
+        { "crash_driver", LAB_CRASH_DRIVER }, { "hang_driver", LAB_HANG_DRIVER } };
     int what = 0;
     for (size_t i = 0; i < sizeof labs / sizeof labs[0]; i++) if (!strcmp(a, labs[i].name)) what = labs[i].what;
     if (what) {
@@ -326,7 +357,7 @@ static void handle_action(int fd, const char *q)
     else if (!strcmp(a, "storm_off")) storm_set(0);
     else if (!strcmp(a, "rogue") || !strcmp(a, "rogue_hb")) {
         char b[400];
-        tidal_rogue_probe(shm, hw_fd, a[5] ? 500 : 0, b, sizeof b);
+        tidal_rogue_probe(shm, hw(), a[5] ? 500 : 0, b, sizeof b);
         reply(fd, "200 OK", "application/json", b, strlen(b));
         return;
     } else if (!strcmp(a, "ack")) {
@@ -419,7 +450,11 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < 100 && !shm; i++) { shm = tidal_shm_map_ro(); if (!shm) usleep(50000); }
-    for (int i = 0; i < 100 && hw_fd < 0; i++) { hw_fd = open(TIDAL_HW_PATH, O_RDONLY | O_CLOEXEC);   /* read only: sensors and status */ if (hw_fd < 0) usleep(50000); }
+    for (int i = 0; i < 100 && shm && hw_fd < 0; i++) {   /* read only: sensors and status */
+        atomic_store(&hw_gen, atomic_load(&shm->driver_gen));
+        hw_fd = open(TIDAL_HW_PATH, O_RDONLY | O_CLOEXEC);
+        if (hw_fd < 0) usleep(50000);
+    }
     if (!shm || hw_fd < 0) { fprintf(stderr, "tidal-web: lungsim not running\n"); return 1; }
     tidal_set_fifo(PRIO_WEB);
 

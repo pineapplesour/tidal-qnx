@@ -189,15 +189,18 @@ button{font:inherit}
         <button class="act" id="fEffort" onclick="effort()"><b>Patient breathes</b><span>spontaneous effort triggers breaths</span></button>
       </div>
       <div class="grid2" style="margin-top:8px">
+        <button class="act danger" onclick="act('crash_driver')"><b>Kill the driver</b><span>SIGKILL lungsim: the guard restarts it</span></button>
+        <button class="act danger" onclick="act('hang_driver')"><b>Freeze the driver</b><span>SIGSTOP lungsim: no reply in 10 ms = hung</span></button>
         <button class="btn sec" onclick="act('crash_guard')">Crash tidal-guard</button>
         <button class="btn sec" onclick="fault('none')">Clear circuit faults</button>
       </div>
     </section>
   <section class="card" id="cWho">
     <h2>Who is driving the blower?</h2>
-    <p class="sub">Four QNX processes. Only tidal-guard may move actuator ownership; the driver enforces it.</p>
+    <p class="sub">Five QNX processes. Only tidal-guard may move actuator ownership; the driver enforces it.</p>
     <div class="arch">
-      <div class="proc" id="pLung"><b>lungsim</b><span>resource manager /dev/tidal/hw · blower + lung model · prio 60</span><div class="pid" id="pidLung"></div></div>
+      <div class="proc" id="pPlant"><b>tidal-plant</b><span>the simulated board: blower, sensors, lung · stops the blower after 100 ms without a command · prio 60</span><div class="pid" id="pidPlant"></div></div>
+      <div class="proc" id="pLung"><b>lungsim</b><span>driver: resource manager /dev/tidal/hw · restarted by the guard if it dies or hangs</span><div class="pid" id="pidLung"></div></div>
       <div class="proc" id="pGuard"><b>tidal-guard</b><span>watchdog, backup breaths, respawn · prio 55</span><div class="pid" id="pidGuard"></div></div>
       <div class="proc" id="pVent"><b>ventd</b><span>1 kHz pressure control · prio 50</span><div class="pid" id="pidVent"></div></div>
       <div class="proc" id="pWeb"><b>tidal-web</b><span>this page, served from QNX · prio 12</span><div class="pid">port 8080</div></div>
@@ -228,8 +231,8 @@ const WIN=10000;               // ms shown
 const buf=[];                  // [t,p,f,v,target,phase,owner,jit]
 let st=null, lastSt=null, tOff=null, lastRecv=0;
 let pending=null;
-const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure"};
-const HIGH=1|4|8|16|64;
+const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure",128:"Blower driver failure"};
+const HIGH=1|4|8|16|64|128;
 
 /* ---------- settings rows ---------- */
 const SET=[
@@ -267,8 +270,8 @@ async function post(u){try{const r=await fetch(u,{method:"POST"});return await r
 async function act(a){
   const t0=Date.now();
   const r=await post("/api/action?do="+a);
-  const msg={crash_guard:"tidal-guard killed itself (lab request)",kill:"Sent SIGKILL to ventd",hang:"Sent SIGSTOP to ventd",resume:"Sent SIGCONT to ventd",reset_stats:"Timing statistics reset",ack:"Alarms acknowledged",storm_on:"Storm started",storm_off:"Storm stopped",rt_on:"Control loop back to SCHED_FIFO 50",rt_off:"Control loop demoted to priority 10 (shares the CPU with the storm)",guard_on:"tidal-guard armed",guard_off:"tidal-guard disarmed"}[a]||a;
-  if(r.ok){toast(msg); if(a!=="reset_stats"&&a!=="ack") logEv(msg, a==="kill"||a==="hang"||a==="guard_off"||a==="rt_off"||a==="crash_guard"?"bad":"", t0);}
+  const msg={crash_guard:"tidal-guard killed itself (lab request)",kill:"Sent SIGKILL to ventd",hang:"Sent SIGSTOP to ventd",resume:"Sent SIGCONT to ventd",reset_stats:"Timing statistics reset",ack:"Alarms acknowledged",storm_on:"Storm started",storm_off:"Storm stopped",rt_on:"Control loop back to SCHED_FIFO 50",rt_off:"tidal-guard demoted the control thread to priority 10 with SchedSet (shares the CPU with the storm)",guard_on:"tidal-guard armed",guard_off:"tidal-guard disarmed",crash_driver:"Sent SIGKILL to the driver (lungsim)",hang_driver:"Sent SIGSTOP to the driver (lungsim)"}[a]||a;
+  if(r.ok){toast(msg); if(a!=="reset_stats"&&a!=="ack") logEv(msg, a==="kill"||a==="hang"||a==="guard_off"||a==="rt_off"||a==="crash_guard"||a==="crash_driver"||a==="hang_driver"?"bad":"", t0);}
   else toast("Failed: "+a+(r.error?" ("+r.error+")":""));
 }
 async function fault(f){const t0=Date.now();const r=await post("/api/patient?fault="+f); if(r.ok){toast(f==="none"?"Circuit faults cleared":"Injected: "+f); logEv(f==="none"?"Circuit faults cleared":"Fault injected: "+f, f==="none"?"ok":"warn", t0);}}
@@ -345,7 +348,7 @@ function onStatus(){
   $("fStuck").classList.toggle("on",s.patient.fault===3);
   $("fEffort").classList.toggle("on",s.patient.effort>0);
   // processes
-  $("pidLung").textContent="pid "+s.pids.lungsim; $("pidGuard").textContent=s.pids.guard?"pid "+s.pids.guard:"not running"; $("pidVent").textContent="pid "+s.pids.ventd;
+  $("pidLung").textContent="pid "+s.pids.lungsim+(s.driver.gen>1?` · instance ${s.driver.gen}`:""); $("pidPlant").textContent="pid "+s.pids.plant; $("pidGuard").textContent=s.pids.guard?"pid "+s.pids.guard:"not running"; $("pidVent").textContent="pid "+s.pids.ventd;
   $("pVent").className="proc"+(drv===1?" own":" dead");
   $("pGuard").className="proc"+(drv===2?" ownG":"");
   // alarms
@@ -357,6 +360,7 @@ function onStatus(){
     if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower: ${s.guard.why||""}`,"warn");
     if(s.guard.handovers>p.guard.handovers) logEv(`Handover measured by the driver: blower without a command for ${(s.guard.gap_us/1000).toFixed(2)} ms`,"");
     if(p.pids.guard&&s.pids.guard!==p.pids.guard) logEv(s.pids.guard?`tidal-guard restarted (pid ${s.pids.guard}) and re-registered with the driver`:`tidal-guard gone; blower owner now: ${["nobody","ventd","tidal-guard"][s.owner]||s.owner}`, s.pids.guard?"ok":"bad");
+    if(s.driver.gen>p.driver.gen&&p.driver.gen>0) logEv(`New driver (pid ${s.pids.lungsim}) started by tidal-guard after "${s.driver.why}"; guard driving again ${s.driver.down_ms} ms after the loss, blower without a command for ${(s.hw.last_gap_us/1000).toFixed(1)} ms`,"warn");
     if(s.guard.restarts>p.guard.restarts) logEv(`ventd respawned (pid ${s.pids.ventd})`,"");
     if(p.driving===2&&s.driving===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
     const na=a&~p.alarms, ca=p.alarms&~a;

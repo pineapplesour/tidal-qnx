@@ -10,7 +10,10 @@ scripts/trace-kill.sh /tmp/tidal-trace     # starts tracelogger on the target, k
 `tools/trace_takeover.py` attributes each kernel call to the process running on that CPU (from the
 `THRUNNING` events) and keeps only the events that matter for the takeover.
 
-Run: 2026-12-05, QNX OS 8.0 x86_64 in QEMU/KVM (inside WSL2), 2 vCPU. Pids: `ventd` 10522646,
+Run: 2026-12-05, QNX OS 8.0 x86_64 in QEMU/KVM (inside WSL2), 2 vCPU, on the image **without** a security
+policy and before the hardware model moved out of the driver into `tidal-plant` (the takeover path is the
+same). On the secure-mode image `tracelogger` is refused (`tracelog_start: Operation not permitted`): the
+policy gives no type the right to trace the kernel. Build the image without `SECPOL` to record one. Pids: `ventd` 10522646,
 `tidal-guard` 10510353, `lungsim` 10498050, `tidal-web` 10510356. Time 0 = the `SignalKill` kernel call.
 
 | t (µs) | CPU | process | kernel event | what it means |
@@ -30,11 +33,12 @@ The blower went **1.23 ms** without a command in this run: 0.77 ms since the con
 was killed, plus 0.46 ms from the kill to the guard's first command. About 80 % of that 0.46 ms (0.37 ms) is process
 teardown before the kernel sends the disconnect pulse; detection to first command took 91 µs.
 
-Over 100 kills at different points of the breath (`tests/gap_stats.py -n 100`), the takeover gap measured
-inside the driver was **0.44 / 0.93 / 2.51 ms** (min / median / max), 100/100 recovered; before the guard sent its
-first command without waiting for its next tick it was 0.90 / 1.48 / 2.09 ms over 20 kills. Full table in
-[gap-stats.md](gap-stats.md). One earlier 20-kill run had a single 74.6 ms gap (airway pressure stayed at PEEP).
-That run did not record the guard's own tick pauses; `gap_stats.py` now does, and in 100 kills the gap did not
-recur and the guard's slowest tick was 4.8 ms. A paused VM is the likely cause; it is not proven.
+Over 100 kills at different points of the breath on the current secure-mode image (`tests/gap_stats.py -n 100`),
+the takeover gap measured inside the driver was **0.51 / 1.10 / 1.88 ms** (min / median / max), 100/100
+recovered. Full table in [gap-stats.md](gap-stats.md). Before the guard sent its first command without waiting
+for its next tick, an earlier 20-kill run gave 0.90 / 1.48 / 2.09 ms. One early 20-kill run had a single
+74.6 ms gap (airway pressure stayed at PEEP); it did not record the guard's own tick pauses. `gap_stats.py` now
+does, and in the two 100-kill runs since then the gap did not recur (slowest guard tick 4.8 and 4.5 ms). A
+paused VM is the likely cause; it is not proven.
 
 The `.kev` file (3.6 MB) is not committed; the script regenerates it.

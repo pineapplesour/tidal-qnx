@@ -3,3 +3,4 @@ build/
 /vm/
 .DS_Store
 __pycache__/
+/vm-secpol/

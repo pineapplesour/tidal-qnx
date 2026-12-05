@@ -1,15 +1,28 @@
 #!/bin/sh
 # Start the Tidal stack on the QNX target. Logs go to /tmp/tidal-*.log and slog2.
 cd /data/tidal/bin
-rm -f /dev/shmem/tidal_state      # fresh shared state on every start
-./lungsim      > /tmp/tidal-lungsim.log 2>&1 &
+# With a security policy (image built with --secpol, see docs/security.md) each
+# process starts in its own type; the policy grants each type only what it
+# needs. Without one, run them as plain root processes.
+if [ -e /proc/boot/secpol.bin ] || [ -e /dev/secpolgenerate ]; then
+    T() { t=$1; shift; on -T "$t" "$@"; }
+else
+    T() { shift; "$@"; }
+fi
+rm -f /dev/shmem/tidal_state /dev/shmem/tidal_hwregs   # fresh state on every start
+# tidal-plant is the simulated hardware (blower, sensors, lung); it keeps
+# running if the driver dies, like a real board.
+T tidal_plant_t ./tidal-plant  > /tmp/tidal-plant.log 2>&1 &
+waitfor /dev/shmem/tidal_hwregs 5
+T tidal_driver_t ./lungsim      > /tmp/tidal-lungsim.log 2>&1 &
 waitfor /dev/tidal/hw 5
 # The guard is restarted if it ever exits; a restarted guard re-registers with
 # the driver and supervises the controller that is already running.
+# -d: if the driver dies or hangs, the guard starts a new one from this path.
 # -L enables the fault lab (demo build): tidal-web may ask the guard to kill,
 # freeze or demote the controller. Leave it out on anything near a patient.
-( while :; do ./tidal-guard -L -s -p /data/tidal/bin/ventd >> /tmp/tidal-guard.log 2>&1; sleep 1; done ) < /dev/null > /dev/null 2>&1 &
+( while :; do T tidal_guard_t ./tidal-guard -L -s -p /data/tidal/bin/ventd -d /data/tidal/bin/lungsim >> /tmp/tidal-guard.log 2>&1; sleep 1; done ) < /dev/null > /dev/null 2>&1 &
 echo $! > /tmp/tidal-guard-loop.pid
-./tidal-web    > /tmp/tidal-web.log 2>&1 &
+T tidal_web_t ./tidal-web    > /tmp/tidal-web.log 2>&1 &
 sleep 2
 ./tidal-stat

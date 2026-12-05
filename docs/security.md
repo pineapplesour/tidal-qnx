@@ -16,6 +16,9 @@ that forges shared state - can it take the blower away from the process that sho
 | Every command that changes the plant needs a write-mode open | the driver (`ocb->ioflag & _IO_FLAG_WR`) | `io_devctl` |
 | The web server cannot write shared state, signal the controller or change the plant | the kernel: it runs as uid 1001 with a read-only mapping and a read-only driver file | `src/web/tidal-web.c` (`procmgr_ability`, `setuid`) |
 | Faults in the demo (kill, freeze, demote, crash the guard, circuit faults) happen only if the guard allows it | the guard, which carries out every fault-lab request, only when started with `-L` | `src/guard/tidal-guard.c` |
+| Only the driver may publish `/dev/tidal/hw`, only the guard its name, only the controller its name; only the guard may start processes, and only as the controller or driver type | the kernel (`procnto`), from the QNX security policy in secure mode | `image/secpol/tidal.policy` |
+| The web server may not signal any process, publish any path, lock memory or start processes, even before it drops root | the kernel, same policy (`tidal_web_t`) | `image/secpol/tidal.policy` |
+| A driver that dies or hangs is replaced; a hung one cannot stall the guard | the guard: kernel timeouts on every driver call (`TimerTimeout`), a watchdog thread that ends a driver whose call has been pending for 10 ms, `posix_spawn` of a new driver, re-registration | `src/guard/tidal-guard.c` (`gcall`, `drv_watch`, `drv_lost`) |
 | Settings come only from validated messages | `ventd` and the guard each keep a private, validated copy; the guard accepts updates only from the current `ventd` pid | `tidal_settings_valid()` in `src/common/common.c` |
 
 Shared memory (`/tidal_state`) is writable by root only (mode 0644). It carries telemetry and the breath
@@ -45,9 +48,8 @@ $ tidal-stat -U 1001 -A
 lungsim: guard pid 13131796 gone, ventd keeps the blower
 lungsim: guard registered, pid 13336595
 
-# a process that is uid 1001 from the start cannot even open the driver
-$ on -u 1001:1001 tidal-stat -A
-{"ok":true,"blocked":true,"uid":1001,"open_driver":"EACCES"}
+# (since r06 the driver node is 0640 root:1001, so a uid 1001 process may open it read-only - the web server
+#  must reopen a driver the guard has restarted after it dropped root; writing still needs root)
 
 # the web server's own attempt, through its API (acceptance tests 12, 15 and 16)
 $ curl -X POST tidal:8080/api/action?do=rogue
@@ -60,11 +62,66 @@ guard: refused hello from pid 14213137 (Operation not permitted)
 guard: TAKEOVER (missed heartbeats), owner switched 72 us after detection
 ```
 
+## The security policy (secpol, secure mode)
+
+The image that the tests run on boots with a QNX security policy in **secure mode**: `procnto` enforces
+`image/secpol/tidal.policy` for every process, and anything the policy does not grant is refused, root or
+not. Each Tidal process runs in its own type:
+
+```
+$ pidin -f a_n | grep -E "tidal|ventd|lungsim"
+  798735 tidal_plant_t    ./tidal-plant
+  815127 tidal_driver_t   ./lungsim
+  831512 tidal_guard_t    ./tidal-guard
+  831515 tidal_web_t      ./tidal-web
+  851994 tidal_ventd_t    data/tidal/bin/ventd       <- spawned by the guard (derive_type tidal_guard_t ventd tidal_ventd_t)
+```
+
+How the policy was made: `SECPOL=develop scripts/build-image.sh vm-secpol` builds an image in which
+`secpolgenerate` records every privileged action; the whole acceptance suite was run on it; the recording was
+read from `/dev/secpolgenerate/policy`. The system services' part of the policy is that recording, unchanged.
+The Tidal part is written by hand from what each process was seen to use, minus what it must never do:
+
+| Type | May | May not |
+|---|---|---|
+| `tidal_plant_t` | lock memory | any channel, connection or path name |
+| `tidal_driver_t` | publish `/dev/tidal/hw` | connect to anything |
+| `tidal_guard_t` | publish its name, connect to the driver and the logger, start processes **only** as `tidal_ventd_t` or `tidal_driver_t` | start anything as itself or another type |
+| `tidal_ventd_t` | publish its settings name, connect to the driver, the guard and the logger | start processes, publish any other path |
+| `tidal_web_t` | switch to uid 1001 once, sockets, connect to the guard, ventd and the driver | signal anyone, publish any path, lock memory, start processes |
+
+Two things got noticeably harder to forge. Without a policy, any root process can publish a path name in
+front of `/dev/tidal/hw` (`_RESMGR_FLAG_BEFORE`) and every process that opens the driver next talks to it
+instead; with the policy that is refused to every type but the driver's. And the guard can no longer be used
+to launch arbitrary programs: `settypeid` limits its children to the two types above.
+
+```
+# without a policy, as root: the path attach succeeds (detached again at once) - a root process could shadow the driver
+$ tidal-stat -A
+{... "attach_driver_path":"EOK","attach_guard_name":"EEXIST","type":0}
+
+# the same image built with the policy in secure mode (2026-12-05)
+$ tidal-stat -A                          # secure mode, a root shell (user_root_t): it may not even connect to the guard
+{"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EBUSY","blower_cmd_rejected":true,"guard_hello":"ENOENT","fake_heartbeats":0,"guard_took_over_after_ms":-1,"attach_driver_path":"EPERM","attach_guard_name":"Invalid argument","type":27}
+$ on -T tidal_ventd_t tidal-stat -A      # a compromised controller (root, controller's type)
+{"ok":true,"blocked":true,"uid":0,"shm_write":"forged","signal_ventd":"EOK","set_owner":"EPERM","register_guard":"EBUSY","blower_cmd_rejected":true,"guard_hello":"EBUSY","fake_heartbeats":0,"guard_took_over_after_ms":-1,"attach_driver_path":"EPERM","attach_guard_name":"EEXIST","type":31}
+$ curl -X POST tidal:8080/api/action?do=rogue     # the web server itself (tidal_web_t, uid 1001)
+{"ok":true,"blocked":true,"uid":1001,"shm_write":"EACCES","signal_ventd":"EPERM","set_owner":"EPERM","register_guard":"EPERM","blower_cmd_rejected":true,"guard_hello":"EPERM","fake_heartbeats":0,"guard_took_over_after_ms":-1,"attach_driver_path":"EPERM","attach_guard_name":"Invalid argument","type":32}
+```
+
+To build it yourself: `SECPOL=secure POLICY=$PWD/image/secpol/tidal.policy scripts/build-image.sh vm-secpol`.
+Without `SECPOL` the same sources build an image with no policy (the start script then starts the processes
+without types), which is what the codelab uses.
+
 ## What is not covered
 
-- `lungsim`, `ventd` and `tidal-guard` still run as root. A root process that starts before the guard could
-  register first; the start script starts the guard right after the driver. The next step is a QNX security
-  policy (`secpol`) that gives each process its own type and only the abilities it uses.
+- `lungsim`, `ventd` and `tidal-guard` still run as root. Abilities do not govern signals or shared-memory
+  writes between processes of the same uid, so a root process (in any type) can still signal the controller
+  or scribble on `/tidal_state` - which is why authority never comes from either. Running the driver and the
+  controller under their own uids is the next step. A root process that starts before the guard could
+  register first; the start script starts the guard right after the driver.
+- The policy's system part is a recording of one run; services that were never exercised (for example USB)
+  may lack rules they need.
 - The fault lab is a demo feature: with `tidal-guard -L`, anyone who can reach port 8080 can ask the guard to
   kill the controller. Leave `-L` out, and bind the web server to `127.0.0.1` (`tidal-web -b`), anywhere else.
 - Everything runs on one CPU and one OS instance. A product would put the guard, or at least a pressure-relief

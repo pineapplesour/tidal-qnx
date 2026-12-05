@@ -1,21 +1,19 @@
 /*
- * lungsim - simulated ventilator hardware + patient lung, published as a
- * QNX resource manager at /dev/tidal/hw.
+ * lungsim - the blower/sensor driver, published as a QNX resource manager at
+ * /dev/tidal/hw. The hardware itself (blower motor, sensors, patient lung) is
+ * simulated by a separate process, tidal-plant; this driver talks to it
+ * through a register block, as a real driver would talk to a board.
  *
- * The control software talks to it exactly as it would talk to a real
- * blower/sensor driver: open() + devctl(). One devctl round trip per control
- * cycle carries the actuator command in and the latest sensor sample out.
- *
- * Physics (single-compartment lung, turbine blower with active exhalation):
- *   blower:  Pb' = (cmd - Pb) / tau
- *   circuit: Paw = (Pb/Rin + Palv/Raw) / (1/Rin + 1/Raw + 1/Rleak)
- *   lung:    Palv = V/C - Pmus(t),  V' = (Paw - Palv)/Raw
- *   sensors: Paw and blower-outlet flow (Pb - Paw)/Rin, with noise
+ * The control software talks to the driver exactly as it would talk to a
+ * real one: open() + devctl(). One devctl round trip per control cycle
+ * carries the actuator command in and the latest sensor sample out.
  *
  * Actuator ownership is arbitrated here: only the safety guard may change
- * the owner, and commands from anyone else are counted and dropped. If no
- * accepted command arrives for 100 ms the "hardware" stops the blower,
- * which is what would happen to a patient if the controller simply died.
+ * the owner, and commands from anyone else are counted and dropped.
+ *
+ * The driver can die like any process. The hardware keeps running (and stops
+ * the blower by itself after 100 ms without a command); the guard notices the
+ * failed or timed-out devctl, starts a new driver and re-registers with it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -32,113 +30,55 @@
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
 #include <sys/procmgr.h>
+#include <secpol/secpol.h>
 #include "tidal.h"
 
-#define SUBSTEPS 4
-#define R_IN     2.0f      /* blower-to-wye resistance cmH2O/(L/s) */
-#define TAU_S    0.015f    /* blower motor time constant */
-#define HW_WATCHDOG_NS (100ull * 1000000ull)
-
 static tidal_shm_t *shm;
+static tidal_hwregs_t *hw;
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 
-/* plant state (guarded by mtx) */
-static tidal_patient_t pat = { .r_cmh2o_lps = 10.0f, .c_ml_cmh2o = 40.0f,
-                               .effort_cmh2o = 0.0f, .effort_bpm = 18.0f,
-                               .fault = FAULT_NONE };
-static float vol_l;          /* lung volume above FRC */
-static float pb;             /* blower actual */
-static float cmd_pb;         /* last accepted command */
 static uint32_t owner = OWNER_NONE;
 static uint32_t seq_applied;
 static uint32_t rejected;
-static uint64_t last_cmd_ns;      /* hardware watchdog window */
 static uint64_t last_accept_ns;   /* time of the last accepted blower command, from anyone */
 static int handover_pending;      /* owner changed; the next accepted command closes the gap */
-static float paw_meas, flow_meas, paw_stuck;
-static uint64_t sample_ns;
-static uint32_t rng = 0x12345678u;
 
-static float noise(float amp)
+static void write_cmd(float v, uint64_t now)
 {
-    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-    return amp * (((float)(rng & 0xffff) / 32768.0f) - 1.0f);
+    uint32_t bits; memcpy(&bits, &v, sizeof bits);
+    atomic_store(&hw->cmd_bits, bits);
+    atomic_store(&hw->cmd_ns, now);
 }
 
-static float pmus_at(double t_s)
+static void read_sensors(tidal_sample_t *o)
 {
-    if (pat.effort_cmh2o <= 0.0f || pat.effort_bpm <= 0.0f) {
-        return 0.0f;
-    }
-    double period = 60.0 / pat.effort_bpm;
-    double ph = fmod(t_s, period);
-    const double dur = 0.8;                 /* inspiratory effort lasts 0.8 s */
-    if (ph > dur) {
-        return 0.0f;
-    }
-    return pat.effort_cmh2o * (float)sin(M_PI * ph / dur);
-}
-
-static void plant_step(uint64_t now)
-{
-    const float dt = 0.001f / SUBSTEPS;
-    double t_s = now / 1e9;
-    float raw = pat.r_cmh2o_lps;
-    float rleak = 1e6f;
-    if (pat.fault == FAULT_OCCLUSION) {
-        raw *= 60.0f;
-    }
-    if (pat.fault == FAULT_DISCONNECT) {
-        rleak = 0.4f;
-        raw = 1e5f;                          /* patient side open: lung sees nothing */
-    }
-    if (owner == OWNER_NONE || (now - last_cmd_ns) > HW_WATCHDOG_NS) {
-        cmd_pb = 0.0f;                       /* hardware watchdog: stop blower */
-    }
-    float c_l = pat.c_ml_cmh2o / 1000.0f;
-    float paw = 0, qin = 0;
-    for (int i = 0; i < SUBSTEPS; i++) {
-        pb += (cmd_pb - pb) * (dt / TAU_S);
-        if (pb < 0) pb = 0;
-        float palv = vol_l / c_l - pmus_at(t_s + i * dt);
-        paw = (pb / R_IN + palv / raw) / (1.0f / R_IN + 1.0f / raw + 1.0f / rleak);
-        float qpat = (paw - palv) / raw;
-        qin = (pb - paw) / R_IN;
-        vol_l += qpat * dt;
-        if (vol_l < -0.3f) vol_l = -0.3f;    /* cannot empty below residual volume */
-    }
-    float p = paw + noise(0.08f);
-    if (pat.fault == FAULT_SENSOR_STUCK) {
-        p = paw_stuck;
-    } else {
-        paw_stuck = p;
-    }
-    paw_meas = p;
-    flow_meas = qin * 60.0f + noise(0.25f);
-    sample_ns = now;
-}
-
-static void *plant_thread(void *arg)
-{
-    (void)arg;
-    tidal_set_fifo(PRIO_PLANT);
-    pthread_setname_np(0, "plant");
-    int chid = ChannelCreate(_NTO_CHF_PRIVATE);
-    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
-    struct sigevent ev;
-    SIGEV_PULSE_INIT(&ev, coid, PRIO_PLANT, PULSE_TICK, 0);
-    timer_t tid;
-    timer_create(CLOCK_MONOTONIC, &ev, &tid);
-    struct itimerspec its = { .it_value = { 0, 1000000 }, .it_interval = { 0, 1000000 } };
-    timer_settime(tid, 0, &its, NULL);
-    struct _pulse p;
     for (;;) {
-        if (MsgReceivePulse(chid, &p, sizeof p, NULL) < 0) continue;
-        pthread_mutex_lock(&mtx);
-        plant_step(tidal_now_ns());
-        pthread_mutex_unlock(&mtx);
+        uint32_t a = atomic_load(&hw->s_seq);
+        if (a & 1) continue;
+        o->paw_cmh2o = hw->paw; o->flow_lpm = hw->flow; o->blower_actual = hw->pb; o->t_ns = hw->t_ns;
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load(&hw->s_seq) == a) return;
     }
-    return NULL;
+}
+
+static void write_patient(const tidal_patient_t *p)
+{
+    atomic_fetch_add(&hw->pat_seq, 1);
+    atomic_thread_fence(memory_order_release);
+    hw->pat = *p;
+    atomic_thread_fence(memory_order_release);
+    atomic_fetch_add(&hw->pat_seq, 1);
+}
+
+static void read_patient(tidal_patient_t *p)
+{
+    for (;;) {
+        uint32_t a = atomic_load(&hw->pat_seq);
+        if (a & 1) continue;
+        *p = hw->pat;
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load(&hw->pat_seq) == a) return;
+    }
 }
 
 /* Who may drive the blower is decided here, from the driver's own state and
@@ -188,21 +128,18 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
                 }
                 handover_pending = 0;
             }
-            cmd_pb = x->cmd.blower_cmh2o;
-            if (cmd_pb < 0) cmd_pb = 0;
-            if (cmd_pb > 60) cmd_pb = 60;    /* hardware pressure relief */
+            float c = x->cmd.blower_cmh2o;
+            if (!isfinite(c) || c < 0) c = 0;
+            if (c > 60) c = 60;              /* hardware pressure relief */
+            write_cmd(c, now);
             seq_applied = x->cmd.seq;
-            last_cmd_ns = now;
             last_accept_ns = now;
         } else if (x->cmd.owner != OWNER_NONE) {
             rejected++;
         }
-        x->out.t_ns = sample_ns;
+        read_sensors(&x->out);
         x->out.seq_applied = seq_applied;
         x->out.owner = owner;
-        x->out.paw_cmh2o = paw_meas;
-        x->out.flow_lpm = flow_meas;
-        x->out.blower_actual = pb;
         x->out.rejected = rejected;
         pthread_mutex_unlock(&mtx);
         nbytes = sizeof(*x);
@@ -241,7 +178,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         if (o->owner != owner) handover_pending = 1;
         owner = o->owner;
         if (o->owner == OWNER_VENTD) auth_ventd = o->ventd_pid;
-        last_cmd_ns = tidal_now_ns();       /* new owner gets a fresh watchdog window */
+        if (o->owner == OWNER_NONE) write_cmd(0.0f, tidal_now_ns());   /* nobody: blower off */
         pthread_mutex_unlock(&mtx);
         atomic_store(&shm->owner, o->owner);
         break;
@@ -249,20 +186,18 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
     case DCMD_TIDAL_SET_PATIENT: {
         if (short_msg(msg, sizeof(tidal_patient_t))) return EINVAL;
         if (!writer) return EPERM;
-        tidal_patient_t *np = data;
+        tidal_patient_t np = *(tidal_patient_t *)data;
+        if (!isfinite(np.c_ml_cmh2o) || np.c_ml_cmh2o < 5) np.c_ml_cmh2o = 5;
+        if (!isfinite(np.r_cmh2o_lps) || np.r_cmh2o_lps < 1) np.r_cmh2o_lps = 1;
         pthread_mutex_lock(&mtx);
-        pat = *np;
-        if (pat.c_ml_cmh2o < 5) pat.c_ml_cmh2o = 5;
-        if (pat.r_cmh2o_lps < 1) pat.r_cmh2o_lps = 1;
+        write_patient(&np);
         pthread_mutex_unlock(&mtx);
         break;
     }
     case DCMD_TIDAL_GET_PATIENT:
         if (short_msg(msg, sizeof(tidal_patient_t))) return EINVAL;
-        pthread_mutex_lock(&mtx);
-        *(tidal_patient_t *)data = pat;
-        pthread_mutex_unlock(&mtx);
-        nbytes = sizeof(pat);
+        read_patient((tidal_patient_t *)data);
+        nbytes = sizeof(tidal_patient_t);
         break;
     default:
         return ENOSYS;
@@ -286,7 +221,7 @@ static int io_close_ocb(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb
         auth_guard = -1;
         guard_ocb = NULL;
         int to_ventd = owner == OWNER_GUARD && auth_ventd > 0 && kill(auth_ventd, 0) == 0;
-        if (to_ventd) { owner = OWNER_VENTD; last_cmd_ns = tidal_now_ns(); handover_pending = 1; }
+        if (to_ventd) { owner = OWNER_VENTD; handover_pending = 1; }
         uint32_t o = owner;
         pthread_mutex_unlock(&mtx);
         atomic_store(&shm->guard_pid, 0);
@@ -306,6 +241,12 @@ int main(int argc, char **argv)
         perror("lungsim: shm");
         return 1;
     }
+    for (int i = 0; i < 100 && !hw; i++) { hw = tidal_hwregs_map(0); if (!hw) usleep(50000); }
+    if (!hw) { fprintf(stderr, "lungsim: no hardware (is tidal-plant running?)\n"); return 1; }
+    /* A restarted driver: the gap the blower saw while no driver existed is
+     * measured from the last command the previous instance wrote. */
+    last_accept_ns = atomic_load(&hw->cmd_ns);
+    handover_pending = last_accept_ns != 0;
     atomic_store(&shm->lungsim_pid, getpid());
 
     dispatch_t *dpp = dispatch_create_channel(-1, DISPATCH_FLAG_NOLOCK);
@@ -319,23 +260,28 @@ int main(int argc, char **argv)
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &cfuncs, _RESMGR_IO_NFUNCS, &iofuncs);
     iofuncs.devctl = io_devctl;
     iofuncs.close_ocb = io_close_ocb;
-    iofunc_attr_init(&attr, S_IFCHR | 0660, NULL, NULL);
+    /* root may open it for writing; the web server's group (uid/gid 1001,
+     * no root) may open it read-only, also after it has dropped root and the
+     * guard has restarted the driver */
+    iofunc_attr_init(&attr, S_IFCHR | 0640, NULL, NULL);
+    attr.uid = 0;
+    attr.gid = TIDAL_WEB_UID;
 
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof rattr);
     rattr.nparts_max = 1;
     rattr.msg_max_size = 2048;
-    if (resmgr_attach(dpp, &rattr, TIDAL_HW_PATH, _FTYPE_ANY, 0, &cfuncs, &iofuncs, &attr) < 0) {
+    /* secpol_resmgr_attach: under a security policy the channel behind
+     * /dev/tidal/hw gets the type the policy names (allow_attach), and only the
+     * types allowed to connect to it can open the driver at all. */
+    if (secpol_resmgr_attach(NULL, dpp, &rattr, TIDAL_HW_PATH, _FTYPE_ANY, 0, &cfuncs, &iofuncs, &attr, NULL) < 0) {
         perror("lungsim: resmgr_attach");
         return 1;
     }
 
-    pthread_attr_t pa;
-    pthread_attr_init(&pa);
-    pthread_t th;
-    pthread_create(&th, &pa, plant_thread, NULL);
-
-    printf("lungsim: %s ready (R=%.0f C=%.0f)\n", TIDAL_HW_PATH, pat.r_cmh2o_lps, pat.c_ml_cmh2o);
+    atomic_store(&shm->owner, OWNER_NONE);
+    atomic_fetch_add(&shm->driver_gen, 1);      /* clients waiting for a new driver may open it now */
+    printf("lungsim: %s ready (pid %d, driver generation %u)\n", TIDAL_HW_PATH, getpid(), atomic_load(&shm->driver_gen));
     fflush(stdout);
     dispatch_context_t *ctp = dispatch_context_alloc(dpp);
     for (;;) {
