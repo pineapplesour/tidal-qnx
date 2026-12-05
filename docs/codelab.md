@@ -228,7 +228,7 @@ Each takes 10-20 minutes and uses only the three files from this codelab. Tidal'
 
 1. **A server that stops after receiving.** Make `worker.c` also serve a request from `guard.c` (`MsgReceive`/`MsgReply`), freeze it with `slay -s STOP worker` while the guard waits for a reply, and watch the guard sit in `REPLY` in `pidin` even with `TimerTimeout`. Then add a second guard thread that kills the worker when a call has been pending for 10 ms. (Tidal: `gcall()` and `drv_watch()` in `src/guard/tidal-guard.c`.)
 2. **Tell "stopped" from "slow".** Before killing, read the worker's thread state with `devctl(fd, DCMD_PROC_TIDSTATUS, ...)` on `/proc/<pid>/as`: `STATE_STOPPED` is a hang, `STATE_RUNNING` or `STATE_READY` may only be a busy CPU. (Tidal: `drv_state()`.)
-3. **Do not count your own lateness.** In `guard.c`, if a tick arrives more than 5 ms late, the guard itself was not run; skip that interval when judging heartbeats, and never move a timestamp past "now" - the bug that cost Tidal 74 false takeovers in an hour. (Tidal: the `GUARD_PAUSE_NS` block.)
+3. **Do not count your own lateness.** In `guard.c`, if a tick arrives more than 5 ms late, the guard itself was not run; skip that interval when judging heartbeats, and never move a timestamp past "now": Tidal's first version did, an unsigned subtraction wrapped, and the guard reported a controller "hung for 18446744073705 ms". (Tidal: the `GUARD_PAUSE_NS` block.)
 
 ## Where to go next
 
