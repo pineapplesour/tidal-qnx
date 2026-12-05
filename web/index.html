@@ -129,7 +129,7 @@ button{font:inherit}
     <div class="kpis">
       <div class="kpi"><div class="k">Peak pressure</div><div class="v"><span id="kPpeak">–</span><span class="u">cmH₂O</span></div><div class="t" id="kPpeakT">limit –</div></div>
       <div class="kpi"><div class="k">PEEP</div><div class="v"><span id="kPeep">–</span><span class="u">cmH₂O</span></div><div class="t" id="kPeepT">set –</div></div>
-      <div class="kpi"><div class="k">Tidal volume</div><div class="v"><span id="kVt">–</span><span class="u">mL</span></div><div class="t" id="kVtT">low alarm –</div></div>
+      <div class="kpi"><div class="k">Exhaled tidal volume</div><div class="v"><span id="kVt">–</span><span class="u">mL</span></div><div class="t" id="kVtT">low alarm –</div></div>
       <div class="kpi"><div class="k">Resp. rate</div><div class="v"><span id="kRr">–</span><span class="u">/min</span></div><div class="t" id="kRrT">set –</div></div>
       <div class="kpi"><div class="k">Control loop</div><div class="v"><span id="kHz">–</span><span class="u">Hz</span></div><div class="t" id="kHzT">jitter –</div></div>
     </div>
@@ -203,7 +203,7 @@ const WIN=10000;               // ms shown
 const buf=[];                  // [t,p,f,v,target,phase,owner,jit]
 let st=null, lastSt=null, tOff=null, lastRecv=0;
 let pending=null;
-const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure: backup ventilation"};
+const ALM={1:"High pressure",2:"Low tidal volume",4:"Apnea",8:"Circuit disconnected",16:"Airway occlusion",32:"Pressure sensor fault",64:"Controller failure"};
 const HIGH=1|4|8|16|64;
 
 /* ---------- settings rows ---------- */
@@ -283,13 +283,14 @@ function onStatus(){
   const s=st, p=lastSt;
   // pill
   const pill=$("pill");
-  if(s.owner===2){pill.className="pill guard";$("pilltxt").textContent="Backup ventilation · tidal-guard";}
-  else if(s.owner===1){pill.className="pill";$("pilltxt").textContent="Ventilating · ventd";}
+  const drv=s.driving;
+  if(drv===2){pill.className="pill guard";$("pilltxt").textContent="Backup ventilation · tidal-guard";}
+  else if(drv===1){pill.className="pill";$("pilltxt").textContent="Ventilating · ventd";}
   else{pill.className="pill off";$("pilltxt").textContent="No controller";}
   // kpis
   $("kPpeak").textContent=s.breath.ppeak.toFixed(1); $("kPpeakT").textContent="limit "+s.settings.ppeak.toFixed(0);
   $("kPeep").textContent=s.breath.peep.toFixed(1); $("kPeepT").textContent="set "+s.settings.peep.toFixed(0);
-  $("kVt").textContent=s.breath.vt.toFixed(0); $("kVtT").textContent="low alarm "+s.settings.vtlow.toFixed(0);
+  $("kVt").textContent=s.breath.vt.toFixed(0); $("kVtT").textContent="VTi "+s.breath.vti.toFixed(0)+" · low alarm "+s.settings.vtlow.toFixed(0);
   $("kRr").textContent=s.breath.rr.toFixed(0); $("kRrT").textContent="set "+s.settings.rate.toFixed(0)+(s.breath.trig?" · last triggered":"");
   const now=s.now_ms;
   if(hzCyc!==null && now-hzT>=900){ hz=(s.timing.cycles-hzCyc)/((now-hzT)/1000); hzCyc=s.timing.cycles; hzT=now; }
@@ -317,8 +318,8 @@ function onStatus(){
   $("fEffort").classList.toggle("on",s.patient.effort>0);
   // processes
   $("pidLung").textContent="pid "+s.pids.lungsim; $("pidGuard").textContent="pid "+s.pids.guard; $("pidVent").textContent="pid "+s.pids.ventd;
-  $("pVent").className="proc"+(s.owner===1?" own":"")+(s.owner!==1&&s.guard.state>0?" dead":"");
-  $("pGuard").className="proc"+(s.owner===2?" ownG":"");
+  $("pVent").className="proc"+(drv===1?" own":" dead");
+  $("pGuard").className="proc"+(drv===2?" ownG":"");
   // alarms
   const a=s.alarms, hi=Object.keys(ALM).filter(b=>a&b&HIGH).map(b=>ALM[b]), med=Object.keys(ALM).filter(b=>a&b&~HIGH).map(b=>ALM[b]);
   $("almHi").classList.toggle("on",hi.length>0); $("almHiTxt").textContent=hi.join(" · ");
@@ -327,7 +328,7 @@ function onStatus(){
   if(p){
     if(s.guard.takeovers>p.guard.takeovers) logEv(`tidal-guard took over the blower (actuator gap ${(s.guard.gap_us/1000).toFixed(1)} ms)`,"warn");
     if(s.guard.restarts>p.guard.restarts) logEv(`ventd respawned (pid ${s.pids.ventd})`,"");
-    if(p.owner===2&&s.owner===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
+    if(p.driving===2&&s.driving===1) logEv(`Handed back to ventd after ${(s.guard.since_takeover_ms-s.guard.since_handback_ms)} ms of backup`,"ok");
     const na=a&~p.alarms, ca=p.alarms&~a;
     for(const b of Object.keys(ALM)) { if(na&b) logEv("Alarm: "+ALM[b],"bad"); if(ca&b) logEv("Cleared: "+ALM[b],"ok"); }
   }

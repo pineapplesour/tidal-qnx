@@ -141,7 +141,7 @@ static void connect_guard(void)
 
 /* ---------- control loop ---------- */
 typedef struct {
-    float vol_ml, ppeak, peep_acc; int peep_n;
+    float vol_ml, vte_ml, ppeak, peep_acc; int peep_n;   /* vol_ml = inspired, vte_ml = exhaled */
     float vt_last; uint64_t last_good_ns;
     int partial;            /* this breath was not fully observed while owning the actuator */
     int disc_ms, ok_ms, stuck_n; float last_paw;
@@ -152,24 +152,26 @@ typedef struct {
 static void end_of_breath(breath_acc_t *b, const tidal_settings_t *s, uint64_t now)
 {
     if (b->partial) {           /* we took over mid-breath: do not judge a half breath */
-        b->vol_ml = 0; b->ppeak = 0; b->peep_acc = 0; b->peep_n = 0; b->insp_cut = 0;
+        b->vol_ml = 0; b->vte_ml = 0; b->ppeak = 0; b->peep_acc = 0; b->peep_n = 0; b->insp_cut = 0;
         b->partial = 0;
         return;
     }
-    shm->vt_ml = b->vol_ml;
+    shm->vt_ml = b->vte_ml;             /* report exhaled volume: a leak cannot inflate it */
+    shm->vti_ml = b->vol_ml;
     shm->ppeak = b->ppeak;
     if (b->peep_n) shm->peep_meas = b->peep_acc / b->peep_n;
     uint64_t prev = atomic_load(&shm->breath_start_ns);
     if (prev && now > prev) shm->rr_meas = 60e9f / (float)(now - prev);
 
-    if (b->vol_ml < s->alarm_vt_low_ml) b->alarms |= ALM_LOW_VT; else b->alarms &= ~ALM_LOW_VT;
+    if (b->vte_ml < s->alarm_vt_low_ml) b->alarms |= ALM_LOW_VT; else b->alarms &= ~ALM_LOW_VT;
     if (b->vol_ml < 60.0f && b->ppeak > s->peep_cmh2o + 0.7f * s->pinsp_cmh2o)
         b->alarms |= ALM_OCCLUSION;
     else
         b->alarms &= ~ALM_OCCLUSION;
     if (b->ppeak <= s->alarm_ppeak) b->alarms &= ~ALM_HIGH_PRESSURE;
-    if (b->vol_ml > 100.0f) b->last_good_ns = now;
-    b->vt_last = b->vol_ml;
+    if (b->vte_ml > 100.0f) b->last_good_ns = now;
+    b->vt_last = b->vte_ml;
+    b->vte_ml = 0;
     b->vol_ml = 0; b->ppeak = 0; b->peep_acc = 0; b->peep_n = 0; b->insp_cut = 0;
 }
 
@@ -281,7 +283,7 @@ static void *control_thread(void *arg)
         uint64_t bs = atomic_load(&shm->breath_start_ns);
         if (mine) {
             int insp = breath_in_insp(&s, now, bs) && !b.insp_cut;
-            int trig = !insp && flow > s.trigger_lpm &&
+            int trig = !insp && !(b.alarms & ALM_DISCONNECT) && flow > s.trigger_lpm &&
                        (float)(now - bs) / 1e9f > s.ti_s + 0.25f;
             if (breath_due(&s, now, bs) || trig) {
                 end_of_breath(&b, &s, now);
@@ -309,18 +311,27 @@ static void *control_thread(void *arg)
         } else {
             integ = 0;                                     /* standby: start bumpless */
         }
-        u = target + R_CIRCUIT * flow / 60.0f + KP * err + integ;
+        /* feed-forward of the circuit pressure drop, bounded so a leak cannot
+         * wind the blower up to full pressure (a disconnect would otherwise
+         * produce a pressure spike at reconnection) */
+        float ff = R_CIRCUIT * flow / 60.0f;
+        if (ff > 6.0f) ff = 6.0f;
+        if (ff < -6.0f) ff = -6.0f;
+        u = target + ff + KP * err + integ;
         if (u < 0) u = 0;
         if (u > 60) u = 60;
 
         /* ---- volume, monitoring, alarms ---- */
         if (mine) {
             if (insp && flow > 0) b.vol_ml += flow / 60.0f * dt * 1000.0f;   /* L/min -> mL */
+            if (!insp && flow < 0) b.vte_ml -= flow / 60.0f * dt * 1000.0f;
             shm->vol_disp += flow / 60.0f * dt * 1000.0f;
             if (shm->vol_disp < 0) shm->vol_disp = 0;
             if (paw > b.ppeak) b.ppeak = paw;
             if (!insp && breath_due(&s, now + 100000000ull, bs)) { b.peep_acc += paw; b.peep_n++; }
-            if (flow > 90.0f && paw < s.peep_cmh2o) { if (++b.disc_ms > 200) b.alarms |= ALM_DISCONNECT; b.ok_ms = 0; }
+            /* disconnect: a large flow keeps leaving the circuit for 600 ms while the
+             * airway pressure cannot build (an intact circuit fills within ~0.5 s) */
+            if (flow > 40.0f && paw < s.peep_cmh2o + 0.5f * s.pinsp_cmh2o) { if (++b.disc_ms > 600) b.alarms |= ALM_DISCONNECT; b.ok_ms = 0; }
             else if (++b.ok_ms > 1000) { b.alarms &= ~ALM_DISCONNECT; b.disc_ms = 0; }
             if (paw == b.last_paw) { if (++b.stuck_n > 300) b.alarms |= ALM_SENSOR; }
             else { b.stuck_n = 0; b.alarms &= ~ALM_SENSOR; }

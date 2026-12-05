@@ -187,6 +187,17 @@ int main(int argc, char **argv)
         if (state == ST_MONITOR) {
             devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);   /* read-only sample */
             if (x.out.paw_cmh2o > s.alarm_ppeak + OVERPRESSURE_MARGIN) over_ms++; else over_ms = 0;
+            atomic_store(&shm->driving, hb_ok ? OWNER_VENTD : OWNER_NONE);
+            if (!hb_ok) {
+                /* Nobody is driving (only possible while disarmed): keep recording what
+                 * the patient experiences so the screen shows it. */
+                atomic_fetch_or(&shm->alarms, ALM_CONTROLLER);
+                atomic_fetch_or(&shm->alarms_latched, ALM_CONTROLLER);
+                tidal_frame_t f = { .t_ns = now, .paw = x.out.paw_cmh2o, .flow = x.out.flow_lpm,
+                                    .vol_ml = shm->vol_disp, .target = 0, .owner = OWNER_NONE,
+                                    .alarms = atomic_load(&shm->alarms) };
+                tidal_push_frame(shm, &f);
+            }
             if (armed && (!hb_ok || over_ms > 50)) {
                 takeover(now, over_ms > 50 ? "overpressure" : "missed heartbeats");
                 state = ST_BACKUP;
@@ -200,6 +211,7 @@ int main(int argc, char **argv)
         }
 
         /* ---------------- backup ventilation ---------------- */
+        atomic_store(&shm->driving, OWNER_GUARD);
         uint64_t bs = atomic_load(&shm->breath_start_ns);
         if (bs == 0 || breath_due(&s, now, bs)) {
             atomic_store(&shm->breath_start_ns, now);

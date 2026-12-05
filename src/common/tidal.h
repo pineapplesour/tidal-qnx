@@ -146,7 +146,9 @@ typedef struct {
     float vol_disp;                   /* displayed volume since breath start (owner integrates) */
 
     /* per-breath results */
-    float vt_ml, ppeak, peep_meas, rr_meas;
+    float vt_ml, ppeak, peep_meas, rr_meas;   /* vt_ml = exhaled tidal volume (VTe) */
+    float vti_ml;                             /* inspired tidal volume (VTi) */
+    _Atomic uint32_t driving;                 /* who is really commanding: 0 nobody, 1 ventd, 2 guard */
 
     /* alarm state */
     _Atomic uint32_t alarms;

@@ -178,8 +178,8 @@ static int status_json(char *b, size_t n)
         "{\"now_ms\":%llu,\"settings\":{\"pinsp\":%.1f,\"peep\":%.1f,\"rate\":%.1f,\"ti\":%.2f,\"trig\":%.1f,"
         "\"rise\":%.0f,\"ppeak\":%.0f,\"vtlow\":%.0f,\"apnea\":%.0f},"
         "\"patient\":{\"r\":%.1f,\"c\":%.1f,\"effort\":%.1f,\"ebpm\":%.0f,\"fault\":%u},"
-        "\"breath\":{\"vt\":%.0f,\"ppeak\":%.1f,\"peep\":%.1f,\"rr\":%.1f,\"count\":%u,\"trig\":%u,\"phase\":%u},"
-        "\"alarms\":%u,\"latched\":%u,\"owner\":%u,\"guard\":{\"armed\":%u,\"state\":%u,"
+        "\"breath\":{\"vt\":%.0f,\"vti\":%.0f,\"ppeak\":%.1f,\"peep\":%.1f,\"rr\":%.1f,\"count\":%u,\"trig\":%u,\"phase\":%u},"
+        "\"alarms\":%u,\"latched\":%u,\"owner\":%u,\"driving\":%u,\"guard\":{\"armed\":%u,\"state\":%u,"
         "\"takeovers\":%u,\"restarts\":%u,\"gap_us\":%u,\"since_takeover_ms\":%lld,\"since_handback_ms\":%lld},"
         "\"pids\":{\"ventd\":%d,\"guard\":%d,\"lungsim\":%d},"
         "\"timing\":{\"cycles\":%llu,\"miss\":%llu,\"skipped\":%llu,\"period_us\":%.3f,\"lat_max_us\":%.1f,\"exec_max_us\":%.1f,"
@@ -188,9 +188,9 @@ static int status_json(char *b, size_t n)
         s.pinsp_cmh2o, s.peep_cmh2o, s.rate_bpm, s.ti_s, s.trigger_lpm, s.rise_ms,
         s.alarm_ppeak, s.alarm_vt_low_ml, s.apnea_s,
         p.r_cmh2o_lps, p.c_ml_cmh2o, p.effort_cmh2o, p.effort_bpm, p.fault,
-        shm->vt_ml, shm->ppeak, shm->peep_meas, shm->rr_meas,
+        shm->vt_ml, shm->vti_ml, shm->ppeak, shm->peep_meas, shm->rr_meas,
         atomic_load(&shm->breath_count), atomic_load(&shm->breath_triggered), atomic_load(&shm->breath_phase),
-        atomic_load(&shm->alarms), atomic_load(&shm->alarms_latched), atomic_load(&shm->owner),
+        atomic_load(&shm->alarms), atomic_load(&shm->alarms_latched), atomic_load(&shm->owner), atomic_load(&shm->driving),
         atomic_load(&shm->guard_armed), atomic_load(&shm->guard_state),
         atomic_load(&shm->takeovers), atomic_load(&shm->restarts), atomic_load(&shm->last_gap_us),
         atomic_load(&shm->last_takeover_ns) ? (long long)((now - atomic_load(&shm->last_takeover_ns)) / 1000000) : -1LL,
@@ -208,15 +208,14 @@ static int status_json(char *b, size_t n)
 
 static int vent_send(tidal_msg_t *m, tidal_reply_t *r)
 {
-    if (vent_coid < 0) vent_coid = name_open(TIDAL_VENT_NAME, 0);
-    if (vent_coid < 0) return ENOENT;
-    if (MsgSend(vent_coid, m, sizeof *m, r, sizeof *r) < 0) {
-        int e = errno;
-        name_close(vent_coid);          /* ventd may have been restarted */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (vent_coid < 0) vent_coid = name_open(TIDAL_VENT_NAME, 0);
+        if (vent_coid < 0) return ENOENT;
+        if (MsgSend(vent_coid, m, sizeof *m, r, sizeof *r) >= 0) return r->status;
+        name_close(vent_coid);          /* ventd was restarted: reconnect once */
         vent_coid = -1;
-        return e;
     }
-    return r->status;
+    return EIO;
 }
 
 static void handle_settings(int fd, const char *q)
