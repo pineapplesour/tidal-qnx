@@ -124,7 +124,7 @@ int main(int argc, char **argv)
     uint64_t last_hb = 0, hb_since = 0, dead_since = tidal_now_ns(), backup_since = tidal_now_ns();
     pid_t ventd = -1;
     int ventd_scoid = -1, hello_seen = 0, over_ms = 0;
-    float integ = 0, vdisp = 0;
+    float integ = 0;
     uint32_t seq = 0;
     if (spawn_first) ventd = spawn_ventd(0);
     LOG(SLOG2_INFO, "tidal-guard: armed (pid %d)", getpid());
@@ -205,7 +205,7 @@ int main(int argc, char **argv)
             atomic_store(&shm->breath_start_ns, now);
             atomic_fetch_add(&shm->breath_count, 1);
             bs = now;
-            vdisp = 0;
+            shm->vol_disp = 0;
         }
         int insp = breath_in_insp(&s, now, bs);
         float target = insp ? breath_target(&s, now, bs) : s.peep_cmh2o;
@@ -215,8 +215,8 @@ int main(int argc, char **argv)
         x.cmd.blower_cmh2o = shm->last_blower_cmd;
         devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL);
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
-        vdisp += flow / 60.0f * dt * 1000.0f;
-        if (vdisp < 0) vdisp = 0;
+        shm->vol_disp += flow / 60.0f * dt * 1000.0f;
+        if (shm->vol_disp < 0) shm->vol_disp = 0;
         float err = target - paw;
         integ += 20.0f * err * dt;
         if (integ > 8) integ = 8;
@@ -227,7 +227,7 @@ int main(int argc, char **argv)
         if (u > 60) u = 60;
         shm->last_blower_cmd = u;
         atomic_store(&shm->breath_phase, (uint32_t)insp);
-        tidal_frame_t f = { .t_ns = now, .paw = paw, .flow = flow, .vol_ml = vdisp, .target = target,
+        tidal_frame_t f = { .t_ns = now, .paw = paw, .flow = flow, .vol_ml = shm->vol_disp, .target = target,
                             .phase = (uint16_t)insp, .owner = OWNER_GUARD,
                             .alarms = atomic_load(&shm->alarms) };
         tidal_push_frame(shm, &f);

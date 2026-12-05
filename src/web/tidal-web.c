@@ -139,15 +139,21 @@ static int qfloat(const char *q, const char *key, float *v)
     return 1;
 }
 
+/* Sockets are non-blocking; a client that cannot take a small reply within
+ * 300 ms is dropped so one stuck browser can never stall the server loop. */
 static void send_all(int fd, const char *buf, size_t len)
 {
+    uint64_t deadline = tidal_now_ns() + 300000000ull;
     while (len) {
-        ssize_t w = send(fd, buf, len, 0);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            if (w < 0 && errno == EAGAIN) { usleep(1000); continue; }
-            return;
+        ssize_t w = send(fd, buf, len, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && errno == EAGAIN) {
+            if (tidal_now_ns() > deadline) return;
+            struct pollfd p = { .fd = fd, .events = POLLOUT };
+            poll(&p, 1, 20);
+            continue;
         }
+        if (w <= 0) return;
         buf += w; len -= (size_t)w;
     }
 }
@@ -306,6 +312,8 @@ static void handle_request(client_t *c)
         const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                         "Cache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
         send_all(c->fd, h, strlen(h));
+        int sb = 256 * 1024;
+        setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
         uint64_t head = atomic_load(&shm->ring_head);
         c->next = head > 2000 ? head - 2000 : 0;
         c->stream = 1;
@@ -396,6 +404,7 @@ int main(int argc, char **argv)
                     for (int i = 0; i < MAX_CLIENTS; i++) if (cl[i].fd < 0) { slot = i; break; }
                     if (slot < 0) { close(fd); continue; }
                     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    fcntl(fd, F_SETFL, O_NONBLOCK);
                     cl[slot].fd = fd; cl[slot].reqlen = 0; cl[slot].stream = 0;
                 }
                 continue;

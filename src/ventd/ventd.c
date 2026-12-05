@@ -142,7 +142,8 @@ static void connect_guard(void)
 /* ---------- control loop ---------- */
 typedef struct {
     float vol_ml, ppeak, peep_acc; int peep_n;
-    float vt_last, vdisp; uint64_t last_good_ns;
+    float vt_last; uint64_t last_good_ns;
+    int partial;            /* this breath was not fully observed while owning the actuator */
     int disc_ms, ok_ms, stuck_n; float last_paw;
     int insp_cut;
     uint32_t alarms;
@@ -150,6 +151,11 @@ typedef struct {
 
 static void end_of_breath(breath_acc_t *b, const tidal_settings_t *s, uint64_t now)
 {
+    if (b->partial) {           /* we took over mid-breath: do not judge a half breath */
+        b->vol_ml = 0; b->ppeak = 0; b->peep_acc = 0; b->peep_n = 0; b->insp_cut = 0;
+        b->partial = 0;
+        return;
+    }
     shm->vt_ml = b->vol_ml;
     shm->ppeak = b->ppeak;
     if (b->peep_n) shm->peep_meas = b->peep_acc / b->peep_n;
@@ -268,6 +274,7 @@ static void *control_thread(void *arg)
         x.cmd.exhale_open = 0;
         if (devctl(hw_fd, DCMD_TIDAL_XFER, &x, sizeof x, NULL) != EOK) continue;
         int mine = (x.out.owner == OWNER_VENTD);
+        if (mine && !was_mine) b.partial = 1;     /* ownership arrived mid-breath */
         float paw = x.out.paw_cmh2o, flow = x.out.flow_lpm;
 
         /* ---- breath state machine ---- */
@@ -279,7 +286,7 @@ static void *control_thread(void *arg)
             if (breath_due(&s, now, bs) || trig) {
                 end_of_breath(&b, &s, now);
                 atomic_store(&shm->breath_start_ns, now);
-                b.vdisp = 0;
+                shm->vol_disp = 0;
                 atomic_fetch_add(&shm->breath_count, 1);
                 atomic_store(&shm->breath_triggered, (uint32_t)(trig && !breath_due(&s, now, bs)));
                 bs = now;
@@ -309,8 +316,8 @@ static void *control_thread(void *arg)
         /* ---- volume, monitoring, alarms ---- */
         if (mine) {
             if (insp && flow > 0) b.vol_ml += flow / 60.0f * dt * 1000.0f;   /* L/min -> mL */
-            b.vdisp += flow / 60.0f * dt * 1000.0f;
-            if (b.vdisp < 0) b.vdisp = 0;
+            shm->vol_disp += flow / 60.0f * dt * 1000.0f;
+            if (shm->vol_disp < 0) shm->vol_disp = 0;
             if (paw > b.ppeak) b.ppeak = paw;
             if (!insp && breath_due(&s, now + 100000000ull, bs)) { b.peep_acc += paw; b.peep_n++; }
             if (flow > 90.0f && paw < s.peep_cmh2o) { if (++b.disc_ms > 200) b.alarms |= ALM_DISCONNECT; b.ok_ms = 0; }
@@ -328,7 +335,7 @@ static void *control_thread(void *arg)
             shm->integ = integ;
         }
         if (mine || x.out.owner == OWNER_NONE) {
-            tidal_frame_t f = { .t_ns = now, .paw = paw, .flow = flow, .vol_ml = b.vdisp,
+            tidal_frame_t f = { .t_ns = now, .paw = paw, .flow = flow, .vol_ml = shm->vol_disp,
                                 .target = target, .phase = (uint16_t)insp,
                                 .owner = (uint16_t)x.out.owner,
                                 .alarms = atomic_load(&shm->alarms), .lat_ns = (uint32_t)lat };

@@ -143,6 +143,7 @@ typedef struct {
     _Atomic uint32_t breath_triggered;/* last breath was patient-triggered */
     float last_blower_cmd;            /* for bumpless restart */
     float integ;                      /* PI integrator state */
+    float vol_disp;                   /* displayed volume since breath start (owner integrates) */
 
     /* per-breath results */
     float vt_ml, ppeak, peep_meas, rr_meas;
