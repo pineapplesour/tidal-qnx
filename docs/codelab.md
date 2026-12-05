@@ -13,7 +13,7 @@ Everything here was run on QNX OS 8.0 (x86_64, QEMU/KVM) while writing it; the o
 ## What you need
 
 - A Linux host (Ubuntu 22.04/24.04 tested via WSL2) with `qemu-system-x86_64`. No root is needed if you use the user-mode networking shown below.
-- A free myQNX account and the **QNX Everywhere** non-commercial licence: <https://www.qnx.com/products/everywhere/>.
+- A free myQNX account and the **QNX Everywhere** non-commercial licence: <https://qnx.software/en/developers/get-started/qnx-everywhere>.
 - The three source files in [docs/codelab/](codelab/): `tick.c`, `guard.c`, `worker.c`.
 
 ## Step 1 - QNX SDP 8.0 and a QEMU target (15 min)
@@ -148,7 +148,9 @@ if (rcvid > 0) {                       /* a message: is it our worker saying hel
     if (msg.hdr.type != HELLO || info.pid != worker) { MsgError(rcvid, EPERM); continue; }
     worker_scoid = info.scoid;         /* info.pid comes from the kernel, not from the sender */
     MsgReply(rcvid, EOK, &ok, sizeof ok);
+    continue;                          /* a message is done; only pulses go on */
 }
+if (rcvid < 0) continue;
 switch (msg.p.code) {                  /* pulses */
 case HEARTBEAT:              if (msg.p.scoid == worker_scoid) last_hb = now_ms();   /* only the worker's connection */
                              break;
